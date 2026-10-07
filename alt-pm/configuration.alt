@@ -52,9 +52,9 @@ let [ config, pkgs, lib, ... ] in:
 	            #     background = /path/to/bg.png;
 	            #     font = 'terminus-16';
 	            #     colors {
-	            #         normal = #FFFFFF;
-	            #         highlight = #00FF00;
-	            #         background = #000000;
+	            #         normal = ''#FFFFFF';
+	            #         highlight = ''#00FF00';
+	            #         background = ''#000000';
 	            #     };
 	            # };
 	        };
@@ -167,11 +167,11 @@ let [ config, pkgs, lib, ... ] in:
 	        # 
 	        # };
 
-			custom {
-				git = 'https://codeberg.org/Miltank/suka.git';
-				enable = false;
+			# custom {
+				# git = 'https://codeberg.org/Miltank/suka.git';
+				# enable = false;
 				# и прочие параметры, что есть в git проекта
-			}
+			# }
 	        
 	        # Polkit
 	        polkit {
