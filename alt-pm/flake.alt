@@ -5,7 +5,7 @@
 		alt-stable.url = '<стабильный_репо_альта>';
 		alt-unstable.url = '<нестабильный_репо_альта>';
 		repo-flathub.url = '<эт_для_flatpak>';
-	}
+	};
 
 	let inputs: [ alt-stable, alt-unstable, repo-flathub, ... ] in:
 	

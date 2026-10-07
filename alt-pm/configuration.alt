@@ -30,9 +30,9 @@ let [ config, pkgs, lib, ... ] in:
 	    # Выбор
 	    kernel = pkgs.linux-zen;
 	    kernelModules = [
-	        'amdgpu' 
-	        # 'i2c-dev'
-	        # 'i2c-piix4'
+	        'amdgpu',
+	        # 'i2c-dev',
+	        # 'i2c-piix4',
 	        # и т.д.
 	    ];
 	    
@@ -52,9 +52,9 @@ let [ config, pkgs, lib, ... ] in:
 	            #     background = /path/to/bg.png;
 	            #     font = 'terminus-16';
 	            #     colors {
-	            #         normal = ''#FFFFFF';
-	            #         highlight = ''#00FF00';
-	            #         background = ''#000000';
+	            #         normal = '#FFFFFF';
+	            #         highlight = '#00FF00';
+	            #         background = '#000000';
 	            #     };
 	            # };
 	        };
@@ -83,7 +83,7 @@ let [ config, pkgs, lib, ... ] in:
 	            frequency = daily;
 	            keep = 7;
 	        };
-	    }
+	    };
 	    
 	    # Дисплей менеджер
 	    displayManager {
@@ -98,7 +98,7 @@ let [ config, pkgs, lib, ... ] in:
 	        
 	        # Тема
 	        theme = lib.find.file: './custom_theme';
-	    }
+	    };
 	    
 	    # Desktop Environment / Window Manager
 	    desktop {
@@ -156,7 +156,7 @@ let [ config, pkgs, lib, ... ] in:
 	        	enable = true;
 	            wheelNeedsPassword = true;
 	            timeout = 15;
-	        }
+	        };
 
 			# doas конфигурация
 	        # doas {
@@ -171,7 +171,7 @@ let [ config, pkgs, lib, ... ] in:
 				# git = 'https://codeberg.org/Miltank/suka.git';
 				# enable = false;
 				# и прочие параметры, что есть в git проекта
-			# }
+			# };
 	        
 	        # Polkit
 	        polkit {
@@ -235,7 +235,14 @@ let [ config, pkgs, lib, ... ] in:
 
 	        # SSH ключи
 	        openssh.authorizedKeys.keys = [
-	            lib.key: "${bash: ./regenerate.sh}"
+	            # lib.key: "${bash: ./regenerate.sh}"
+	            lib.key: """
+				${bash: '''
+#!/usr/bin/env bash
+
+echo $(cat /proc/sys/kernel/random/uuid)
+				'''}
+				""",
 	        ];
 	        
 	        env {
@@ -273,4 +280,4 @@ let [ config, pkgs, lib, ... ] in:
 }
 
 
-# version this conf: alpha 0.0.4 (a0.0.4)
+# version this conf: alpha 0.0.5 (a0.0.5)

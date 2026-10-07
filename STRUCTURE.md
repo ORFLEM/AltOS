@@ -88,6 +88,6 @@ AltOS — декларативный дистрибутив поверх ALT Lin
 
 | Файл | Назначение | Состояние |
 |------|-----------|-----------|
-| `flake.alt` | входы и выходы флейка | **парсится altval**; решения парсера приняты (`PM.md` §5.1) |
-| `configuration.alt` | основной конфиг системы | **парсится altval** (вкл. exec-интерполяцию `${bash: …}`) |
-| `hardware-conf.alt` | железо, ФС, swap, boot | **парсится altval**; импортируется configuration.alt |
+| `alt-pm/flake.alt` | входы и выходы флейка | **парсится altval**; решения парсера приняты (`PM.md` §5.1) |
+| `alt-pm/configuration.alt` | основной конфиг системы | **парсится altval** (вкл. exec-интерполяцию `${bash: …}`) |
+| `alt-pm/hardware-conf.alt` | железо, ФС, swap, boot | **парсится altval**; импортируется configuration.alt |

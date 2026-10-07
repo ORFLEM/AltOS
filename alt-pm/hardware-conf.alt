@@ -3,10 +3,10 @@ let [ config, pkgs, modulesPath, ... ] in:
 	cpu {
 		vendor = 'amd';
 		platform = 'x86_64';
-	}
+	};
 	gpu {
 		vendor = 'amd';
-	}
+	};
 	fileSystems.'/' {
 		device = '/dev/disk/by-uuid/';
 		fsType = 'btrfs';
@@ -33,6 +33,6 @@ let [ config, pkgs, modulesPath, ... ] in:
 		package = pkgs.systemd;
 
 		# instructions = lib.find.file: "./pid1.instructs"; - это для кастомных pid, тип, если захочется runit или ещё чёт
-	}
+	};
 	networking.useDHCP = true;
 }

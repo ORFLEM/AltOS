@@ -3,20 +3,31 @@
 // Проверяет синтаксис файлов .alt по спецификации из PM.md:
 //   - шапки модулей:  let [ a, b, ... ] in:   и   let inputs: [ a, b, ... ] in:
 //   - наборы { a = 1; }, секции cpu { ... }, вложенные и точечные имена
-//     (env.variables { ... }, alt.gc { ... }, openssh.authorizedKeys.keys = ...)
-//   - строки-три вида: '...' (без переменных), "текст ${переменная}"
-//     (интерполяция: имя, путь.по.атрибутам или команда), ```...```
-//     (многострочный). Команда: ${bash: ./script.sh} — выполняется
-//     alt-pm ТОЛЬКО при изменении alt.lock и только с warning.
+//     (env.variables { ... }, alt.gc { ... }, openssh.authorizedKeys.keys = ...);
+//     записи набора завершаются «;» — между записями обязательна,
+//     перед «}» последнюю можно опустить
+//   - строки-четыре вида (матрица: кавычки × переменные × строки):
+//       '...'      однострочная, без переменных
+//       "..."      однострочная, с интерполяцией ${}
+//       '''...'''  многострочная, без переменных (удобно для скриптов)
+//       "\"\"\"...\"\"\"  многострочная, с интерполяцией
+//     Интерполяция ${...}: имя, путь.по.атрибутам или команда —
+//     ${bash: ./script.sh} (путь) либо ${bash: ''' скрипт '''} (инлайн).
+//     Семантика exec (утверждено владельцем): alt-pm выполняет команду
+//     ТОЛЬКО при изменении alt.lock и только с warning.
 //   - голые слова (строки; идентификаторы из шапки — переменные)
 //   - «#» — всегда комментарий (до конца строки); «//» больше не комментарий
 //   - цвета — обычные строки: '#RRGGBB' (решение команды: darkside)
 //   - пути: ./x, ../x, /x, ~/x
-//   - списки [ a, b ] (разделители необязательны), записи в списках
-//     [ device = /dev/sda; ] и [ altpkgs = x, unstable = y ] (одна запись)
+//   - списки: элементы разделяются «,» (висячая ок); «ключ = значение» —
+//     отдельный элемент (одна пара): [ altpkgs = x, unstable = y ] —
+//     два элемента; мульти-поле — только явный набор { … }
 //   - with pkgs: [ ... ];   и   лямбды lib.find.file: './theme'
-//   - импорты: относительные пути из атрибута imports проверяются
-//     на существование и валидируются рекурсивно (защита от циклов)
+//   - ссылки на модули: любой относительный путь, оканчивающийся на .alt
+//     (imports = [ ./x.alt ], configuration = ./configuration.alt, …) —
+//     проверка существования и рекурсивная валидация, защита от циклов
+//   - ошибки «пропущена «;»» собираются ВСЕ за один прогон (парсер
+//     восстанавливается); фатальные ошибки — первые, дальше бессмысленно
 //
 // Семантические проверки (схема опций, этап B) — НЕ входят в прототип.
 //
@@ -59,7 +70,7 @@ const (
 	TEOF    TokKind = iota
 	TIdent          // идентификатор или голое слово (включает точки: pkgs.linux-zen)
 	TNumber         // число
-	TString         // строка ('...', "...", ```...```)
+	TString         // строка ('...', "...", '''...''', "\"\"\"".")
 	TPath           // путь (./ ../ / ~/)
 	TPunct          // { } [ ] ( ) = ; , . :
 )
@@ -67,9 +78,9 @@ const (
 type Token struct {
 	Kind     TokKind
 	Val      string
-	Quote    string   // для TString: "'", "\"", "```"
-	PathKind string   // для TPath: "rel", "abs", "home"
-	Parts    []any    // для TString с интерполяцией: {"text": "..."} / {"var": "user.name"}
+	Quote    string // для TString: "'", "\"", "'''", "\"\"\""
+	PathKind string // для TPath: "rel", "abs", "home"
+	Parts    []any  // для TString с интерполяцией: {"text"} / {"var"} / {"exec"}
 	Pos      Pos
 }
 
@@ -111,6 +122,14 @@ func (l *Lexer) peekAt(n int) byte {
 	return l.src[l.i+n]
 }
 
+// atSeq проверяет, что дальше идёт последовательность s.
+func (l *Lexer) atSeq(s string) bool {
+	if l.i+len(s) > len(l.src) {
+		return false
+	}
+	return l.src[l.i:l.i+len(s)] == s
+}
+
 func (l *Lexer) advance() {
 	if l.i < len(l.src) {
 		if l.src[l.i] == '\n' {
@@ -120,6 +139,12 @@ func (l *Lexer) advance() {
 			l.col++
 		}
 		l.i++
+	}
+}
+
+func (l *Lexer) advanceN(n int) {
+	for k := 0; k < n; k++ {
+		l.advance()
 	}
 }
 
@@ -162,6 +187,23 @@ func (l *Lexer) Tokenize() ([]Token, []error) {
 		start := l.i
 		c := l.src[l.i]
 		switch {
+		// тройные кавычки — ДО одинарных (иначе ветки недостижимы)
+		case c == '\'' && l.peekAt(1) == '\'' && l.peekAt(2) == '\'':
+			t, err := l.lexMultiPlain()
+			if err != nil {
+				errs = append(errs, err)
+				l.advance()
+			} else {
+				toks = append(toks, t)
+			}
+		case c == '"' && l.peekAt(1) == '"' && l.peekAt(2) == '"':
+			t, err := l.lexInterpString("\"\"\"", true)
+			if err != nil {
+				errs = append(errs, err)
+				l.advance()
+			} else {
+				toks = append(toks, t)
+			}
 		case c == '\'':
 			t, err := l.lexSingle()
 			if err != nil {
@@ -171,15 +213,7 @@ func (l *Lexer) Tokenize() ([]Token, []error) {
 				toks = append(toks, t)
 			}
 		case c == '"':
-			t, err := l.lexDouble()
-			if err != nil {
-				errs = append(errs, err)
-				l.advance()
-			} else {
-				toks = append(toks, t)
-			}
-		case c == '`' && l.peekAt(1) == '`' && l.peekAt(2) == '`':
-			t, err := l.lexMulti()
+			t, err := l.lexInterpString("\"", false)
 			if err != nil {
 				errs = append(errs, err)
 				l.advance()
@@ -252,9 +286,6 @@ func (l *Lexer) lexPath(kind string) Token {
 		if strings.ContainsRune(";,:{}[]()\"'#", rune(c)) {
 			break
 		}
-		if c == '/' && l.peekAt(1) == '/' { // начало комментария
-			break
-		}
 		l.advance()
 	}
 	return Token{Kind: TPath, Val: l.src[start:l.i], PathKind: kind, Pos: p}
@@ -272,15 +303,31 @@ func (l *Lexer) lexSingle() (Token, error) {
 			return Token{Kind: TString, Val: val, Quote: "'", Pos: p}, nil
 		}
 		if c == '\n' {
-			return Token{}, errAt(p, "перенос строки внутри '...' — используйте ```...```")
+			return Token{}, errAt(p, "перенос строки внутри '...' — используйте '''...'''")
 		}
 		l.advance()
 	}
 	return Token{}, errAt(p, "незакрытая строка '...'")
 }
 
-// validInterp проверяет содержимое ${...}: допустимы "имя", "путь.по.атрибутам"
-// и льготный вариант прототипа "имя: ./путь".
+// lexMultiPlain: '''...''' — многострочная строка без переменных
+// (удобно встраивать скрипты: $, ${} и кавычки внутри не трогаются).
+func (l *Lexer) lexMultiPlain() (Token, error) {
+	p := l.pos()
+	l.advanceN(3) // '''
+	start := l.i
+	for l.i < len(l.src) {
+		if l.atSeq("'''") {
+			val := l.src[start:l.i]
+			l.advanceN(3)
+			return Token{Kind: TString, Val: val, Quote: "'''", Pos: p}, nil
+		}
+		l.advance()
+	}
+	return Token{}, errAt(p, "незакрытая многострочная строка '''...'''")
+}
+
+// validInterp проверяет содержимое ${...}: допустимы "имя" и "путь.по.атрибутам".
 func validInterp(s string) bool {
 	i := 0
 	readName := func() bool {
@@ -302,48 +349,49 @@ func validInterp(s string) bool {
 			return false
 		}
 	}
-	if i < len(s) && s[i] == ':' {
-		i++
-		if i < len(s) && s[i] == '/' { // путь до конца: ./regenerate.sh
-			i = len(s)
-			return true
-		}
-		if i < len(s) && isIdentStart(s[i]) {
-			if !readName() {
-				return false
-			}
-		}
-	}
 	return i >= len(s)
 }
 
-// parseExecInterp разбирает «cmd: ./путь» в интерполяции — команду,
-// которую выполнит alt-pm (только при изменении alt.lock, с warning).
-func parseExecInterp(s string) (string, string, bool) {
+// parseExecInterp разбирает «cmd: цель» в интерполяции — команду, которую
+// выполнит alt-pm (только при изменении alt.lock, с warning). Цель —
+// путь (${bash: ./script.sh}) или инлайн-скрипт (${bash: ''' … '''}).
+func parseExecInterp(s string) (cmd, target string, inline bool, ok bool) {
 	i := strings.IndexByte(s, ':')
 	if i <= 0 {
-		return "", "", false
+		return "", "", false, false
 	}
-	cmd := strings.TrimSpace(s[:i])
-	execPath := strings.TrimSpace(s[i+1:])
-	if cmd == "" || execPath == "" {
-		return "", "", false
+	cmd = strings.TrimSpace(s[:i])
+	body := strings.TrimSpace(s[i+1:])
+	if cmd == "" || body == "" {
+		return "", "", false, false
 	}
 	for j := 0; j < len(cmd); j++ {
 		if !isIdentCont(cmd[j]) {
-			return "", "", false
+			return "", "", false, false
 		}
 	}
-	if !(strings.HasPrefix(execPath, "./") || strings.HasPrefix(execPath, "../") ||
-		strings.HasPrefix(execPath, "/") || strings.HasPrefix(execPath, "~/")) {
-		return "", "", false
+	// инлайн-скрипт в тройных кавычках
+	if strings.HasPrefix(body, "'''") || strings.HasPrefix(body, "\"\"\"") {
+		q := body[:3]
+		rest := body[3:]
+		end := strings.LastIndex(rest, q)
+		if end < 0 {
+			return "", "", false, false // незакрытый блок — ошибку даст валидация
+		}
+		return cmd, rest[:end], true, true
 	}
-	return cmd, execPath, true
+	if !(strings.HasPrefix(body, "./") || strings.HasPrefix(body, "../") ||
+		strings.HasPrefix(body, "/") || strings.HasPrefix(body, "~/")) {
+		return "", "", false, false
+	}
+	return cmd, body, false, true
 }
 
-func (l *Lexer) lexDouble() (Token, error) {
+// lexInterpString: "..." (multiline=false) и "\"\"\"...\"\"\" (multiline=true) —
+// строки с интерполяцией ${}: переменная или exec-команда.
+func (l *Lexer) lexInterpString(quote string, multiline bool) (Token, error) {
 	p := l.pos()
-	l.advance() // "
+	l.advanceN(len(quote))
 	var parts []any
 	var buf strings.Builder
 	var valB strings.Builder
@@ -356,12 +404,12 @@ func (l *Lexer) lexDouble() (Token, error) {
 	for l.i < len(l.src) {
 		c := l.src[l.i]
 		switch {
-		case c == '"':
-			l.advance()
+		case l.atSeq(quote):
+			l.advanceN(len(quote))
 			flush()
-			return Token{Kind: TString, Val: valB.String(), Quote: "\"", Parts: parts, Pos: p}, nil
-		case c == '\n':
-			return Token{}, errAt(p, "перенос строки внутри \"...\" — используйте ```...```")
+			return Token{Kind: TString, Val: valB.String(), Quote: quote, Parts: parts, Pos: p}, nil
+		case c == '\n' && !multiline:
+			return Token{}, errAt(p, "перенос строки внутри \"...\" — используйте тройные кавычки")
 		case c == '\\':
 			n := l.peekAt(1)
 			if n == '"' || n == '\\' || n == '$' {
@@ -386,18 +434,23 @@ func (l *Lexer) lexDouble() (Token, error) {
 			}
 			content := l.src[cs:l.i]
 			l.advance() // }
-			if cmd, execPath, ok := parseExecInterp(content); ok {
-				// ${bash: ./script.sh} — команда: alt-pm выполняет её
-				// только при изменении alt.lock и только с warning.
+			if cmd, target, inline, ok := parseExecInterp(content); ok {
+				// ${bash: ./script.sh} или ${bash: ''' … '''}
 				flush()
-				parts = append(parts, map[string]any{
-					"exec": map[string]string{"cmd": cmd, "path": execPath},
-				})
+				if inline {
+					parts = append(parts, map[string]any{
+						"exec": map[string]string{"cmd": cmd, "script": target},
+					})
+				} else {
+					parts = append(parts, map[string]any{
+						"exec": map[string]string{"cmd": cmd, "path": target},
+					})
+				}
 				valB.WriteString("${" + content + "}")
 				continue
 			}
 			if !validInterp(content) {
-				return Token{}, errAt(p, "в ${%s} допустимы: имя, путь.по.атрибутам или команда «cmd: ./путь»", content)
+				return Token{}, errAt(p, "в ${%s} допустимы: имя, путь.по.атрибутам или команда «cmd: ./путь» / «cmd: '''скрипт'''»", content)
 			}
 			flush()
 			parts = append(parts, map[string]string{"var": content})
@@ -408,46 +461,27 @@ func (l *Lexer) lexDouble() (Token, error) {
 			l.advance()
 		}
 	}
-	return Token{}, errAt(p, "незакрытая строка \"...\"")
-}
-
-func (l *Lexer) lexMulti() (Token, error) {
-	p := l.pos()
-	l.advance()
-	l.advance()
-	l.advance() // ```
-	start := l.i
-	for l.i < len(l.src) {
-		if l.src[l.i] == '`' && l.peekAt(1) == '`' && l.peekAt(2) == '`' {
-			val := l.src[start:l.i]
-			l.advance()
-			l.advance()
-			l.advance()
-			return Token{Kind: TString, Val: val, Quote: "```", Pos: p}, nil
-		}
-		l.advance()
-	}
-	return Token{}, errAt(p, "незакрытый многострочный текст ```...```")
+	return Token{}, errAt(p, "незакрытая строка %s...%s", quote, quote)
 }
 
 // ---------- AST ----------
 
 type Node struct {
-	Type     string   `json:"type"`              // module header set section assign string number color path word var list record pair with lambda let
-	Name     string   `json:"name,omitempty"`    // имя секции/присваивания/слова/переменной
-	Dotted   string   `json:"dotted,omitempty"`  // полное точечное имя (openssh.authorizedKeys.keys)
-	Value    string   `json:"value,omitempty"`   // скалярное значение
-	Quote    string   `json:"quote,omitempty"`   // "'", "\"", "```"
+	Type     string   `json:"type"`                // module header set section assign string number path word var list record pair with lambda let
+	Name     string   `json:"name,omitempty"`      // имя секции/присваивания/слова/переменной
+	Dotted   string   `json:"dotted,omitempty"`    // полное точечное имя (openssh.authorizedKeys.keys)
+	Value    string   `json:"value,omitempty"`     // скалярное значение
+	Quote    string   `json:"quote,omitempty"`     // "'", "\"", "'''", "\"\"\""
 	PathKind string   `json:"path_kind,omitempty"` // rel abs home
-	Pos      string   `json:"pos,omitempty"`     // "строка:колонка"
-	Parts    []any    `json:"parts,omitempty"`   // интерполяция: {"text"|"var"}
-	Attrs    []*Node  `json:"attrs,omitempty"`   // set
-	Items    []*Node  `json:"items,omitempty"`   // list
-	Pairs    []*Node  `json:"pairs,omitempty"`   // record
-	Target   string   `json:"target,omitempty"`  // with/lambda
-	Body     *Node    `json:"body,omitempty"`    // значение/тело
-	Names    []string `json:"names,omitempty"`   // шапка/let
-	Header   *Node    `json:"header,omitempty"`  // module
+	Pos      string   `json:"pos,omitempty"`       // "строка:колонка"
+	Parts    []any    `json:"parts,omitempty"`     // интерполяция: {"text"|"var"|"exec"}
+	Attrs    []*Node  `json:"attrs,omitempty"`     // set
+	Items    []*Node  `json:"items,omitempty"`     // list
+	Pairs    []*Node  `json:"pairs,omitempty"`     // record
+	Target   string   `json:"target,omitempty"`    // with/lambda
+	Body     *Node    `json:"body,omitempty"`      // значение/тело
+	Names    []string `json:"names,omitempty"`     // шапка/let
+	Header   *Node    `json:"header,omitempty"`    // module
 }
 
 // ---------- парсер ----------
@@ -456,6 +490,7 @@ type Parser struct {
 	toks []Token
 	i    int
 	vars map[string]bool // имена из шапок/let — для правила голых слов
+	errs []error         // восстановимые ошибки (собираются все, парсер идёт дальше)
 }
 
 func (p *Parser) peek() Token {
@@ -489,16 +524,20 @@ func (p *Parser) expect(kind TokKind, val string) (Token, error) {
 	return p.next(), nil
 }
 
-func (p *Parser) eatSemi() {
-	if p.peek().Is(TPunct, ";") {
+// endEntry: записи набора завершаются «;». Перед «}» последнюю
+// можно опустить. Пропущенная «;» — ВОССТАНАВЛИВАЕМАЯ ошибка:
+// копится в p.errs, парсер продолжает — в отчёт попадают все пропуски
+// в файле за один прогон, а не первый.
+func (p *Parser) endEntry() {
+	t := p.peek()
+	if t.Is(TPunct, ";") {
 		p.next()
+		return
 	}
-}
-
-func (p *Parser) eatListSeps() {
-	for p.peek().Is(TPunct, ",") || p.peek().Is(TPunct, ";") {
-		p.next()
+	if t.Is(TPunct, "}") || t.Kind == TEOF {
+		return
 	}
+	p.errs = append(p.errs, errAt(t.Pos, "ожидалась «;» после записи набора"))
 }
 
 func (p *Parser) ParseModule() (*Node, error) {
@@ -589,7 +628,9 @@ func (p *Parser) parseNameList() ([]string, error) {
 		}
 		if t.Kind == TIdent {
 			names = append(names, p.next().Val)
-			p.eatListSeps()
+			if p.peek().Is(TPunct, ",") {
+				p.next()
+			}
 			continue
 		}
 		return nil, errAt(t.Pos, "в списке имён ожидалось имя, а не %s", describe(t))
@@ -633,7 +674,7 @@ func (p *Parser) parseEntry() (*Node, error) {
 		if err != nil {
 			return nil, err
 		}
-		p.eatSemi()
+		p.endEntry()
 		return n, nil
 	}
 
@@ -644,7 +685,7 @@ func (p *Parser) parseEntry() (*Node, error) {
 			if err != nil {
 				return nil, err
 			}
-			p.eatSemi()
+			p.endEntry()
 			return n, nil
 		}
 		name := p.next().Val
@@ -670,7 +711,7 @@ func (p *Parser) parseEntry() (*Node, error) {
 				return nil, err
 			}
 			node := &Node{Type: "assign", Name: name, Dotted: dotted, Body: val}
-			p.eatSemi()
+			p.endEntry()
 			return node, nil
 		}
 		if p.peek().Is(TPunct, "{") {
@@ -679,7 +720,7 @@ func (p *Parser) parseEntry() (*Node, error) {
 				return nil, err
 			}
 			node := &Node{Type: "section", Name: name, Dotted: dotted, Body: body}
-			p.eatSemi()
+			p.endEntry()
 			return node, nil
 		}
 		return nil, errAt(p.peek().Pos, "после «%s» ожидалось «=» или «{», а не %s", dotted, describe(p.peek()))
@@ -695,7 +736,7 @@ func (p *Parser) parseEntry() (*Node, error) {
 				return nil, err
 			}
 			node := &Node{Type: "assign", Name: t.Val, Dotted: t.Val, Body: val}
-			p.eatSemi()
+			p.endEntry()
 			return node, nil
 		}
 		if p.peek().Is(TPunct, "{") {
@@ -704,7 +745,7 @@ func (p *Parser) parseEntry() (*Node, error) {
 				return nil, err
 			}
 			node := &Node{Type: "section", Name: t.Val, Dotted: t.Val, Body: body}
-			p.eatSemi()
+			p.endEntry()
 			return node, nil
 		}
 		return nil, errAt(p.peek().Pos, "после строки-ключа ожидалось «=» или «{», а не %s", describe(p.peek()))
@@ -715,7 +756,7 @@ func (p *Parser) parseEntry() (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	p.eatSemi()
+	p.endEntry()
 	return val, nil
 }
 
@@ -823,6 +864,7 @@ func (p *Parser) parseList() (*Node, error) {
 		return nil, err
 	}
 	list := &Node{Type: "list"}
+	first := true
 	for {
 		t := p.peek()
 		if t.Is(TPunct, "]") {
@@ -832,38 +874,42 @@ func (p *Parser) parseList() (*Node, error) {
 		if t.Kind == TEOF {
 			return nil, errAt(open.Pos, "не закрыт список [ … ] (пропущена «]»?)")
 		}
-		// запись: «имя = значение» (цепочка пар через ,/; — одна запись)
-		if t.Kind == TIdent && p.peekAt(1).Is(TPunct, "=") {
-			rec := &Node{Type: "record"}
-			for {
-				key := p.next() // TIdent — проверено выше
-				if _, err := p.expect(TPunct, "="); err != nil {
-					return nil, err
-				}
-				val, err := p.parseValue()
-				if err != nil {
-					return nil, err
-				}
-				rec.Pairs = append(rec.Pairs, &Node{Type: "pair", Name: key.Val, Body: val})
-				// продолжение той же записи?
-				save := p.i
-				p.eatListSeps()
-				if p.peek().Kind == TIdent && p.peekAt(1).Is(TPunct, "=") {
-					continue
-				}
-				p.i = save
-				break
+		if !first {
+			// элементы списка разделяются «,» (висячая запятая разрешена)
+			if !t.Is(TPunct, ",") {
+				return nil, errAt(t.Pos, "ожидалась «,» между элементами списка")
 			}
-			list.Items = append(list.Items, rec)
-			p.eatListSeps()
-			continue
+			p.next()
+			if p.peek().Is(TPunct, "]") {
+				p.next()
+				return list, nil
+			}
 		}
-		item, err := p.parseValue()
-		if err != nil {
-			return nil, err
+		// элемент: «ключ = значение» (одна пара — отдельный элемент) или значение
+		if p.peek().Kind == TIdent && p.peekAt(1).Is(TPunct, "=") {
+			key := p.next()
+			if _, err := p.expect(TPunct, "="); err != nil {
+				return nil, err
+			}
+			val, err := p.parseValue()
+			if err != nil {
+				return nil, err
+			}
+			list.Items = append(list.Items, &Node{Type: "record", Pairs: []*Node{
+				{Type: "pair", Name: key.Val, Body: val},
+			}})
+			// стиль наборов: терпим одну висячую «;» после пары
+			if p.peek().Is(TPunct, ";") && !p.peekAt(1).Is(TPunct, ";") {
+				p.next()
+			}
+		} else {
+			item, err := p.parseValue()
+			if err != nil {
+				return nil, err
+			}
+			list.Items = append(list.Items, item)
 		}
-		list.Items = append(list.Items, item)
-		p.eatListSeps()
+		first = false
 	}
 }
 
@@ -913,7 +959,10 @@ func (v *Validator) check(path string, top bool) {
 
 	p := &Parser{toks: toks, vars: map[string]bool{}}
 	mod, err := p.ParseModule()
-	if err != nil {
+	for _, e := range p.errs { // восстановимые: весь список, не первая
+		v.report(abs, e.Error())
+	}
+	if err != nil { // фатальная: дальше структура непредсказуема
 		v.report(abs, err.Error())
 		return
 	}
@@ -936,15 +985,43 @@ func (v *Validator) check(path string, top bool) {
 		return
 	}
 	dir := filepath.Dir(abs)
-	for _, imp := range findImports(mod) {
-		child := filepath.Join(dir, imp)
+	for _, ref := range altRefs(mod) {
+		child := filepath.Join(dir, ref)
 		st, err := os.Stat(child)
 		if err != nil || st.IsDir() {
-			v.report(abs, "импорт не найден: "+imp)
+			v.report(abs, "файл .alt не найден: "+ref)
 			continue
 		}
 		v.check(child, false)
 	}
+}
+
+// altRefs собирает все относительные пути к .alt в дереве AST —
+// любая ссылка вида ./name.alt (imports, configuration = ./…, и т.д.)
+// считается ссылкой на модуль и проверяется рекурсивно.
+func altRefs(n *Node) []string {
+	var out []string
+	var walk func(x *Node)
+	walk = func(x *Node) {
+		if x == nil {
+			return
+		}
+		if x.Type == "path" && x.PathKind == "rel" && strings.HasSuffix(x.Value, ".alt") {
+			out = append(out, x.Value)
+		}
+		for _, a := range x.Attrs {
+			walk(a)
+		}
+		for _, it := range x.Items {
+			walk(it)
+		}
+		for _, pr := range x.Pairs {
+			walk(pr)
+		}
+		walk(x.Body)
+	}
+	walk(n)
+	return out
 }
 
 // writeJSON пишет AST модуля в <jsonDir>/<имя>.json (configuration.alt →
@@ -967,21 +1044,6 @@ func (v *Validator) writeJSON(abs string, mod *Node) error {
 		fmt.Printf("%s: JSON → %s\n", abs, out)
 	}
 	return nil
-}
-
-// findImports: атрибут imports = [ ./x.alt, ... ] верхнего уровня.
-func findImports(mod *Node) []string {
-	var out []string
-	for _, a := range mod.Attrs {
-		if a.Type == "assign" && a.Name == "imports" && a.Body != nil && a.Body.Type == "list" {
-			for _, it := range a.Body.Items {
-				if it.Type == "path" && it.PathKind == "rel" {
-					out = append(out, it.Value)
-				}
-			}
-		}
-	}
-	return out
 }
 
 func main() {
