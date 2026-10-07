@@ -11,13 +11,13 @@
 |--------|------|--------|
 | §1.1 | NixOS/nix (store, поколения) | ⬜ не начато |
 | §1.2 | NixOS/nixpkgs (модульная система) | ⬜ не начато |
-| §1.3 | dnf5 / libdnf5 | ✅ структура каталогов собрана |
-| §1.4 | libsolv + rpm | ✅ структура каталогов собрана |
+| §1.3 | dnf5 / libdnf5 | ✅ структура каталогов + ⚠ поведение целевых модулей задокументировано без кода (§1.3) |
+| §1.4 | libsolv + rpm | ✅ структура каталогов + ⚠ поведение fsm/cpio/psm/rpmscript задокументировано без кода (§1.4) |
 | §1.5 | ALT: mkimage, gear, hasher, mkimage-profiles | ✅ базово собрано (GitHub-мирообразы) |
 | §1.5 | Sisyphus: формат репо, repodata | ✅ проверено на живых зеркалах |
 | §1.5 | Ximper (Etersoft) | ✅ собрано: сборка = apt+mkimage, рантайм = eepm; **перехода на dnf5 НЕТ** |
 | §1.5 | alterator | ⚠ частично: инсталлятор Ximper построен на alterator (без чтения самого alterator, Anubis) |
-| §1.6 | Ответы на чек-лист | ⚠ частично (2 из 4; п.2 додвинута находкой eepm) |
+| §1.6 | Ответы на чек-лист + сверка имён пакетов `configuration.alt` | ⚠ частично (2 из 4; п.2 — eepm+генератор RPM-MD; пакеты сверены с p11/Sisyphus 2026-10-07) |
 
 **Блокеры доступа:**
 - `git.altlinux.org` / `en.altlinux.org` — бот-защита Anubis (PoW). Используем GitHub-мирообразы `altlinux/*`.
@@ -136,6 +136,71 @@ transaction_callbacks, versionlock_config`.
 | Как работает history? | `transaction_history.cpp` + `db/` + сериализация `transaction_sr`; откат = `transaction_merge` + повтор. |
 | Как задать задачу солверу? | `solv/solver.cpp` обёртка: пул из `solv_repo`, goals → `libsolv_solver_solve`. ⬜ Прочитать детально. |
 
+#### Без кода: документация поведения целевых модулей (2026-10-07)
+> Документируем **назначение и ожидаемое поведение** по структуре/публичной документации dnf5.
+> Детальное чтение кода — ⬜ (в §7 «этап чтения», для отчёта). alt-pm эти модули **не вызывает**
+> (референс), поведение переносим на Go.
+
+**`libdnf5/rpm/package.cpp` (+ `rpm_signature.cpp`) — NEVRA-модель и подписи:**
+- Одна единица = **RPM-пакет**: name, epoch, version, release, arch (NEVRA) + аджайлы (sticky),
+  Provides/Requires/Recommends, файлы, размеры, контрольные суммы, даты, вендор/лицензия.
+  → Наша модель пакета для `/alt/store` (`название-версия-иттерация@hash`, §1 архитектуры) —
+  NEVRA-часть хранится внутри прозрачной части имени, hash = H(входов).
+- **Проверка подписей/digest** (`rpm_signature.cpp`): проверка PGP-подписи и MD5/SHA через librpm.
+  → Для alt-pm: проверку подписи RPM делаем через **librpm** (cgo) при заносе в store
+  (уже подтверждено PM.md: librpm входить будет).
+- Что фиксируем без кода: поле «артифакт» пакета и его подпись — вход для hash store-пути
+  и для доверия каналу.
+
+**`libdnf5/transaction/transaction_history.cpp` — история транзакций:**
+- Запись транзакции: **тип (install/upgrade/downgrade/erase/distrosync/obsolete)**, набор
+  пакетов «было—стало» (самостоятельный список с нейтральными идентификаторами),
+  причины (user/dependency/group), время, id из БД SQLite.
+- Откат-history (`dnf5 history undo/redo/rollback`) работает **на этой записи**: повтор
+  транзакции в обратку/вперёд через `transaction_merge`.
+- → Для alt-pm: это образец **manifest поколения** `{ rpm_txn, store_paths, config_hash,
+  timestamp }` (AGENTS.md §1.5 / PM.md §2.4 п.8). Разница: у нас откатываются сразу оба слоя
+  (RPM+store), а не только rpm.
+- Что фиксируем без кода: схему «что мы хотим видеть в history alt-pm» — сравниваем по цели,
+  а не по коду.
+
+**`libdnf5/transaction/transaction_sr.cpp` — сериализация состояния (smart reload):**
+- Дамп «состояния системы» (какие пакеты/репозитории на момент транзакции) — чтобы после
+  offline-перезагрузки восстановить контекст. Для `dnf5 history` это база «состояния».
+- → Для alt-pm: аналог **`generation.toml`** — сериализация поколения: конфиг, входы,
+  id транзакции rpm, список store-путей. Формат (TOML в вариане PM.md §2.4 п.6) решаем сами.
+- Что фиксируем без кода: минимальный набор полей поколения, который гарантирует
+  согласованный откат.
+
+**`libdnf5/transaction/offline.cpp` — отложенные (offline) транзакции:**
+- Транзакция откладывается и применяется при следующей загрузке (иначе нарушает целостность
+  системы при большом обновлении/перезагрузке). Механика: планировщик + применение при старте.
+- → Для alt-pm: **механизм активации поколения** (симлинки + скриплеты при загрузке, §1.6 AGENTS.md)
+  архитектурно то же самое: запланировать переключение → применить на следующем старте атомарно.
+- Что фиксируем без кода: сценарий «сервер обновился, поколение включится при рестарте» —
+  совпадает с нашей политикой активации.
+
+**`libdnf5/solv/solver.cpp` — постановка задачи libsolv:**
+- Оборачивает libsolv: собирает `pool` из репозиториев, ставит **goals** (install/remove/upgrade/
+  best/upgrade...), вызывает `libsolv_solver_solve`, упаковывает результат (транзакция или
+  список проблем/конфликтов).
+- Плюс dnf5 добавляет абстракции над голым солвером: recomends (слабые зависимости), vendor
+  policy, excludes, модули, дистапгрейды — это «политики dnf5», которых в libsolv нет.
+- → Для alt-pm: этот слой **пишем сами на Go** поверх libsolv (cgo). Здесь изучаем как образец:
+  какие goals и политики нужны AltOS (каналы p11/Sisyphus не смешивать → vendor/policy
+  изоляция — обязательная политика).
+- Что фиксируем без кода: перечень постановок задачи (install прямо, upgrade системы, откат)
+  и требование «ABI канала» как политики солвера (AGENTS.md §0: каналы не смешивать).
+
+**`dnf5/` (CLI) — как API собирается в user-facing поведение:**
+- Команды: `install/remove/upgrade/distrosync/autoremove`, `repo*`, `history*`, `search`/`info`,
+  `check-update`, `offline*`, `versionlock` и т.п. Каждая — тонкая обёртка над libdnf5 (Base →
+  Repo → Solver → Transaction → History).
+- Полезно как **готовый список функциональности alt-pm CLI** (что должно быть как минимум):
+  императивные команды, история/откат, работа с репо. Devel-уровень: `dnf5` покажет, какие
+  шаги минимально связывают API в рабочий поток.
+- Что фиксируем без кода: маппинг «команда dnf5 → её аналог в alt-pm» — для спеки CLI (этап C).
+
 ---
 
 ### 1.4 Соседние репозитории
@@ -185,6 +250,55 @@ transaction_callbacks, versionlock_config`.
 | Как извлечь payload без установки? | `rpm2cpio`-путь: lead + header + cpio-payload (`lib/cpio.cc`); или `fsm` в chroot. ⬜ Написать прототип распаковки в `/alt/store`. |
 | Где выполняются %post/%pre? | `psm.cc` (пакетная машина состояний) → `rpmscript.cc`. В alt-pm переносим на этап **активации поколения** (политика §1.6 AGENTS.md). |
 | Какие гарантии даёт rpm? | Проверка digest/подписи (`rpmvs`), порядок (`order.cc`), транзакционность rpmdb — **не нужны** (наш store атомарен поколениями). |
+
+#### Без кода: документация поведения целевых модулей (2026-10-07)
+> Документируем **назначение и ожидаемое поведение** по структуре/документации librpm.
+> Детальное чтение кода — ⬜ (этап чтения в §7, для отчёта и прототипа на Go).
+
+**`lib/fsm.cc` + `fsm.hh` — file state machine (распаковка payload в ФС):**
+- Побуждает/обходит **каждый файл пакета**: распаковка (cpio), установка атрибутов
+  (perms/owner), обработка `%config`/`%lang`/`%ghost`/`%doc`, хардлинки/симлинки,
+  digest-проверка после записи, обновление уже существующих файлов (triggers, backup).
+- Работает **уже на** экстракте из header+payload; сама не исполняет скриплеты
+  (это `psm`/`rpmscript`).
+- → Для alt-pm: нужна **урезанная «fsm»** — только распаковка cpio-файлов в каталог
+  `/alt/store` (без rpmdb, без скриплетов, без обновления существующих ФС). Симлинки и
+  скриплеты — на этап **активации поколения**. Что фиксируем без кода:
+  необходимые свойства файлов (путь, mode, owner, symlink target) — их хранит
+  **cpio-заголовок + header RPM**.
+
+**`lib/cpio.cc` — payload-формат:**
+- Payload RPM = **cpio-архив** (формат `newc`), идущий после lead+header. Каждая запись —
+  путь, режим, uid/gid, размер, время; имена реального пути объединены с сериализованными
+  атрибутами в `RPMTAG_*`-таблице (пути с префиксами вроде `./usr/...`).
+- `rpm2cpio`-подход: читать lead → header → cpio-поток без записи в rpmdb.
+- → Для alt-pm: **это и есть формат распаковки в store**. Прототип этапа C = свой cpio-
+  ридер (header parsing + newc) на Go либо использование librpm `rpmReadPackageFile` +
+  сквозной cpio. Что фиксируем без кода: минимальный ридер = lead(96 байт) + header
+  (магию, определения, индексы) + cpio newc.
+
+**`lib/psm.cc` — package state machine (жизненный цикл установки):**
+- Оркестрирует **фазы транзакции**: `notinstalled → pre → unpack → post → notinstalled`
+  и т.п. Состояния: до/после `%pre`, до/после `%post`, `%preun`/`%postun`/`%trigger*`/`%pretrans`/
+  `%posttrans`. Держит «текущий файл», вызывает `fsm` и `rpmscript` в правильном порядке.
+- Скриплеты исполняются **здесь** (через `rpmscript`), а не во время распаковки.
+- → Для alt-pm: **политика скриплетов при активации поколения** (AGENTS.md §1.6: системный
+  базовый слой — выполняем, userland — игнорируем/sandbox). Что фиксируем без кода:
+  порядок фаз установки ALT-пакетов и где именно исполнять `%post` — при материализации
+  симлинков, после того как FHS доступен.
+
+**`lib/rpmscript.cc/hh` — интерпретация скриплетов:**
+- Собственно запуск `%pre/%post/%preun/%postun/%trigger`-команд: шелл (`/bin/sh`), передача
+  аргументов (например, число пакетов после установки для `%post`), подстановка
+  `RPM_*`/макросов (`%{...}`), вывод в лог/поля в rpmdb.
+- Через `rpmfc`/`macro` расширяет макросы (`%{_bindir}` и т.п.) для корректного пути.
+- → Для alt-pm: реализация «хуков активации поколения» скриплетов **своя** (см. §1.4,
+  «пишем с нуля»), но семантика (когда вызывается, что получает скриплет) — из `rpmscript`.
+  Что фиксируем без кода: точки вызова скриплетов и передаваемые аргументы.
+
+> **Что это значит для этапа C (прототип на Go):** распаковка = lead+header+cpio `newc` → store
+> (нужен свой ридер или librpm); скриплеты и симлинки — **не** часть распаковки, а фаза
+> активации поколения (порядок фаз из `psm`, исполнение — аналог `rpmscript`).
 
 ---
 
@@ -241,11 +355,29 @@ README: «конфигурация, как и образ — объект пос
   `repomd.xml` (+ `.asc` — подписан!), `primary.xml.zst`, `filelists.xml.zst`, `other.xml.zst`.
   - **Формат проверен (2026-10-07):** в repomd.xml на каждую запись — `checksum type="sha256"`
     **и** `open-checksum`+`open-size` (признак современного createrepo_c / dnf5-совместимого
-    генератора), файлы `*-{primary,filelists,other}.xml.zst` с sha256-именами. Сам инструмент
-    из repomd не идентифицируется.
-  - **Вывод:** генератор RPM-MD для Sisyphus у Etersoft **уже работает** (см. §7.2). Наш индекс —
-    либо форк их скрипта, либо свой поверх pkglist/APT. ⬜ Выяснить имя генератора:
-    поискать `createrepo_c`/`gen-repodata` в проектах Etersoft и в `ximper-builder` (§6 п.3).
+    генератора), файлы `*-{primary,filelists,other}.xml.zst` с sha256-именами.
+  - **Генератор НАЙДЕН (2026-10-07) — `etersoft-admin-essentials`/`etersoft-cron/`:**
+    - `dnf-metadata-functions.sh` — функции `generate_dnf_metadata`, `sign_dnf_metadata`,
+      `publish_dnf_metadata`, `make_dnf_primary_files`, `generate_snapshot_dnf_metadata`;
+    - **инструмент: `createrepo_c`** (ALT-сборка с флагом **`--primary-files`**) с опциями
+      `--update --checksum sha256 --pkglist <list> --outputdir <tmp> <repo_root>`;
+      `createrepo_c --help | grep -- --primary-files` — выбор версии,
+      `create_repo_from_list.sh`/korinf для APT используют `genbasedir` (см. ниже);
+    - **`--primary-files`** — фича Etersoft-пути: список файловых зависимостей берётся из
+      **APT-pkglist** (не из проверки всех RPM): `xz -dc pkglist.classic.xz | pkglist-query
+      '[%{REQUIRENAME}\n]...'`, фильтр `^/`, sort -u → dnf резвит файловые зависимости
+      БЕЗ скачивания filelists.xml;
+    - **подпись repomd.xml**: detached `.asc` ключом `mirror-metadata@etersoft.ru`
+      (для `repo_gpgcheck=1`); публикация атомарная (два rename: repodata→old,
+      tmp→repodata);
+    - покрытие: `ALTLinux/*` + `Etersoft/Sisyphus/Deferred{,BETA,DEVEL}`
+      (`regenerate-deferred-dnf-metadata.sh`), миграция layout — `migrate-dnf-metadata-layout.sh`;
+    - ⚠ **проверено на зеркале:** repodata есть только у **Sisyphus** и его под-бренчей;
+      p10/p11/c9f2 — только pkglist (RPM-MD для них не генерится).
+  - **Вывод:** наш индекс (§6 п.3) = **форк этой цепочки на Go** (createrepo_c-совместимый
+    выход) либо прямой вызов `createrepo_c` (+ `apt-repo-tools` `pkglist-query`). APT-pkglist
+    остаётся источником истины прямо как у Etersoft: оба мира (APT и dnf5) покрыты одним
+    источником.
 
 #### Ximper Linux (Etersoft) — «переход на dnf5» НЕ подтверждён
 **ФАКТЫ (gitlab.eterfund.ru API + GitHub, 2026-10-07):**
@@ -346,9 +478,34 @@ README: «конфигурация, как и образ — объект пос
 | № | Вопрос | Источник | Статус |
 |---|--------|----------|--------|
 | 1 | Как устроены `mkimage`-профили? Можно ли собрать минимальную систему без apt-rpm (чистый chroot из RPM)? | DISTRO.md §2.5 | ⚠ Частично: см. §1.5. Профили = conf.d/sub.in/features.in + `APTCONF`. **Без apt-rpm — вопрос открыт:** hasher умеет `hsh-initroot` из RPM, но наполнение профиля настроено под apt. ⬜ Прочитать `mkimage` `config-hasher.mk.in` + `bin/`. |
-| 2 | Формат Sisyphus-репозитория? Генерация repodata? Что сделал Ximper для dnf5? | DISTRO.md §2.5 | ✅/⚠ Формат = бинарный APT-pkglist (§1.5); RPM-MD уже есть у Etersoft (`updates.etersoft.ru/.../repodata/`, подписан). **Ximper для dnf5: ничего принципиального — сборка осталась apt-овой, dnf5 есть лишь как backend внутри epm (`EPM_BACKEND=dnf5`); рантайм-операции — через eepm.** Генератор RPM-MD у Etersoft ⬜ (createrepo_c?). |
+| 2 | Формат Sisyphus-репозитория? Генерация repodata? Что сделал Ximper для dnf5? | DISTRO.md §2.5 | ✅/⚠ Формат = бинарный APT-pkglist (§1.5); RPM-MD уже есть у Etersoft (`updates.etersoft.ru/.../repodata/`, подписан). **Ximper для dnf5: ничего принципиального — сборка осталась apt-овой, dnf5 есть лишь как backend внутри epm (`EPM_BACKEND=dnf5`); рантайм-операции — через eepm.** **Генератор RPM-MD найден (2026-10-07):** `createrepo_c` с `--primary-files` + `pkglist-query` (apt-repo-tools), скрипты `etersoft-admin-essentials/etersoft-cron/dnf-metadata-functions.sh` (§1.5). |
 | 3 | Как работает `alterator`, от чего зависит? Реалистичен ли свой инсталлятор поверх alt-pm? | DISTRO.md §2.5 | ✅/⚠: сам alterator не читан (Anubis), но **полный сценарий установки Ximper прочитан** (`installer-distro-ximper`, ref=sisyphus): stage2(live)/stage3(новая система), `installer-steps`, alterator-модули, pre/postinstall-хуки (§1.5). Наш путь: либо эта среда поверх alt-pm, либо свой QML-инсталлятор (решение владельца, §2.4 п.7); `installer-steps` — шаблон сценария установки. |
 | 4 | Железный слой: ядро, initrd, модули — что берёт ALT и как собирается? | DISTRO.md §2.5 | ⬜ Не начато. |
+
+### Сверка имён пакетов `configuration.alt` с p11 / Sisyphus (2026-10-07)
+
+Источники: p11 — `mirror.yandex.ru/altlinux/p11/branch/x86_64/RPMS.classic/` (листинг, 22627 имён);
+Sisyphus — `updates.etersoft.ru/.../x86_64/repodata/` primary.xml (24395 пакетов). Избыточно точных
+выводов нет — на уровне имён.
+
+| Имя в черновике | p11 | Sisyphus | Комментарий (реальность ALT) |
+|---|---|---|---|
+| `base` | — (SRPM `base` = IDS «Base Analysis and Security Engine», бинарников от него в primary p11/SIS нет) | как p11 | **Метапакета «база системы» в ALT нет.** База формируется составом метапрофиля mkimage + пакетами типа `basesystem`/`installer-distro-*-stage3`. ⬜ Определить аналог. |
+| `systemd` | ✅ | ✅ | Точное имя совпадает. |
+| `grub` | ед. пакета нет; есть `grub-pc`, `grub-efi`, `grub-common`, `grub-common-extra`, `grub-mount`, `grub-customizer` | та же раскладка | в `bootloader.type` писать `grub-pc` (BIOS) / `grub-efi` (UEFI) |
+| `pkgs.linux-zen` | ❌ нет (`linux-zen`/`kernel-image-zen`/`std-def`/`un-def` отсутствуют) | ❌ нет | Ядра в ALT **версионные**: `kernel-image-6.12`, `kernel-image-6.18` (обе ветки), Sisyphus дополнительно `kernel-image-7.1`, `-for-vm`, `-rt`, `-talos`, `-magicbook`. Модули — `kernel-modules-*`, ассоциируются суффиксом версии (LiME, drm, amneziawg, …). ⬜ Выбрать ядро (6.18 — актуальная LTS обоих веток). |
+| `pkgs.sddm` | ✅ | ✅ | + `sddm-config-editor`, `sddm-kcm` |
+| `NetworkManager` | ✅ (заглавная N — в ALT имя с большой) | ✅ | в `network.backend` имя регистрозависимо |
+| `mkpipewire` (`pipewire-alsa/pulse/jack`) | `pipewire` ✅, `pipewire-jack` ✅; `pipewire-alsa`/`pipewire-pulse` ❌ (теперь входят в основной `pipewire`) | как p11 | extraModules: только `pipewire-jack` для alt-pm |
+| `mesa` | прямого нет; `mesa-dri-drivers`, `mesa-demos`, `mesa-gears`, `mesa-info` | как p11 | драйверы = `mesa-dri-drivers` |
+| `bash` | ❌ голого `bash` нет; `bash5` (актуальный), `bash4`, `bash3`, `bash-builtin-lockf`, `bash-devel` | та же | `users.<name>.shell` указывать `bash5` |
+| `distrobox` | ❌ | ❌ | в Sisyphus упоминается только в правиле `ananicy` (`/etc/ananicy.d/.../distrobox.rules`), пакета нет. ⬜ Аналог/решение |
+| `firefox`, `telegram-desktop`, `helix`, `btop`, `swayfx`, `fastfetch`, `yazi`, `python3`, `sudo`, `qemu`, `libvirt`, `pipewire`, `polkit`, `udev` | все ✅ | все ✅ | — |
+
+Примечания:
+- имён `kernel-image-std-def`/`kernel-image-un-def` в актуальных p11/Sisyphus больше нет — ядра переименованы в версионные;
+- для индекса (§6 п.3): ключевые зависимости ядра передаются через **`kernel-modules-<версия>`** и опции модулей, а не через метапакет `linux-zen`; это упрощает dnf5-резолв (обычные RPM Requires/Provides);
+- ALT-файловая разметка загрузчика (grub-pc/grub-efi) согласуется с `boot.loader` в `configuration.alt`.
 
 ---
 
@@ -375,7 +532,7 @@ README: «конфигурация, как и образ — объект пос
 | `fileSystems` дублирование | Задаётся и в `hardware-conf.alt`, и в `configuration.alt` | Развести: факт (устройства, UUID, fsType) → `hardware-conf.alt`, политика (mountOptions, snapshots) → `configuration.alt` |
 | UUID разделов | Не определены в `hardware-conf.alt` | Определить схему (см. 2.1) |
 | Способ установки | BIOS/UEFI, GRUB/системный загрузчик не заданы | Определить (см. 2.1) |
-| Имена пакетов в `configuration.alt` | `system.packages = [ base, systemd, grub ]`, `kernel = pkgs.linux-zen`, `bootloader.type = pkgs.grub`, `displayManager.type = pkgs.sddm` — таких пакетов нет (AGENTS.md §5) | Для индекса (§6 п.3) нужны реальные имена пакетов ALT: сверить список черновика с p11/Sisyphus |
+| Имена пакетов в `configuration.alt` | `system.packages = [ base, systemd, grub ]`, `kernel = pkgs.linux-zen`, `bootloader.type = pkgs.grub`, `displayManager.type = pkgs.sddm` — таких пакетов нет (AGENTS.md §5) | Ҷастично сверено (**2026-10-07**, по p11 `pkglist.classic` + Sisyphus `primary.xml`, полный список в §1.6): `linux-zen` в ALT нет вообще → ядра **версионные**: `kernel-image-6.12`/`6.18` (обе ветки), Sisyphus ещё `7.1`; `grub` → `grub-pc`/`grub-efi`/`grub-common` (обе ветки); `sddm` ✅ (обе); `systemd` ✅ (обе); `base` — **метапакета в ALT нет** (в Sisyphus это IDS Base Analysis and Security Engine) → нужен пакет-аналог: список из `basesystem`/метапрофиля mkimage |
 | Разнобой `;` после блоков | Есть блоки и с `;`, и без: без — `filesystem`, `displayManager`, `sudo`, `custom`, `cpu`, `gpu`; с — `bootloader`, `desktop` и др. | Сверить с грамматикой (вопрос PM); до этого черновики могут не проходить полный прогон |
 
 
@@ -505,8 +662,9 @@ README: «конфигурация, как и образ — объект пос
 
 ### Этап D — сборка дистрибутива (ПОСЛЕ этапа C PM)
 3. ⬜ **Индекс:** свой генератор repodata из репозиториев ALT
-   (данные: RPM-MD у Etersoft уже есть — решить: форк их генератора vs свой поверх APT-pkglist;
-   учесть substitution-зеркало из §2.4 п.5)
+   (✅ путь Etersoft найден: `createrepo_c --primary-files` + `pkglist-query` из apt-repo-tools,
+   скрипты `etersoft-cron/dnf-metadata-functions.sh` — §1.5; решение «форк их цепочки vs
+   свой на Go» — ⬜; учесть substitution-зеркало из §2.4 п.5)
 4. ⬜ **Сборка образа:** `mkimage` + `gear` + `hasher`
    (ключевой вопрос: обход apt-rpm при наполнении — см. §1.6 п.1)
 5. ⬜ **Инсталлятор:** свой (QML/Quickshell — решение владельца, §2.4 п.7) либо alterator как среда установки (§1.6 п.3)
@@ -539,9 +697,10 @@ README: «конфигурация, как и образ — объект пос
 - [ ] **Запросить исходники `eepm-dbus`** (D-Bus-сервис `ru.etersoft.EPM`) — нет ни в Etersoft/eepm, ни в открытых проектах (§1.5)
 - [x] **Дочитать `installer-distro-ximper`** (gitlab.eterfund, ref=sisyphus): `installer-steps`, `preinstall.d/`, `postinstall.d/`, `alterator-menu/` — ✅ прочитано (§1.5, altorater)
 - [ ] Разобрать `mkimage-profiles` детально (`features.in/`, `sub.in/`; `conf.d/README` уже прочитан) — позиция владельца (§2.3 п.2): точки врезки под декларативный AltOS
-- [ ] Выяснить, чем Etersoft генерирует RPM-MD (createrepo_c?) — решить форк vs свой генератор (§6 п.3)
+- [x] **Выяснить, чем Etersoft генерирует RPM-MD** — ✅ **`createrepo_c` с `--primary-files`**
+      (ALT-сборка) + `pkglist-query` из `apt-repo-tools`; скрипты — `etersoft-admin-essentials/etersoft-cron/dnf-metadata-functions.sh`, подпись `mirror-metadata@etersoft.ru` (§1.5). Решение по форку/своему генератору — §6 п.3.
 - [ ] Определить инструмент btrfs-снапшотов и его связь с generation.toml (§2.1)
-- [ ] Сверить реальные имена пакетов ALT из `configuration.alt` (base, grub, linux-zen, sddm) с p11/Sisyphus (§2.2)
+- [x] Сверить реальные имена пакетов ALT из `configuration.alt` (base, grub, linux-zen, sddm) с p11/Sisyphus (§2.2) — **сделано 2026-10-07**, таблица в §1.6
 - [ ] Запросить у orflem копию/ссылку на Nix-прототип (`~/altnix` больше не существует — AGENTS.md §9 устарел)
 
 #### Детализация задач чтения кода (что именно читать)
@@ -552,18 +711,23 @@ README: «конфигурация, как и образ — объект пос
 - [ ] `src/nix`: generations и переключение профилей — референс для поколений alt-pm
 
 **dnf5 (дочитать):**
-- [ ] `libdnf5/rpm/package.cpp`, `rpm_signature.cpp` — NEVRA-модель, проверка подписей
+- [ ] `libdnf5/rpm/package.cpp`, `rpm_signature.cpp` — NEVRA-модель, проверка подписей —
+      ⚠ **поведение задокументировано без кода** (§1.3); чтение кода — ⬜
 - [ ] `libdnf5/transaction/transaction_history.cpp`, `transaction_sr.cpp`, `offline.cpp` —
       история, сериализация (кандидат в `generation.toml`, §2.4 п.8), offline-транзакции
-      (кандидат в механизм активации поколения)
-- [ ] `libdnf5/solv/solver.cpp` — постановка задачи для libsolv
-- [ ] `dnf5/` CLI — как API собирается в пользовательское поведение
+      (кандидат в механизм активации поколения) — ⚠ **поведение задокументировано без кода** (§1.3)
+- [ ] `libdnf5/solv/solver.cpp` — постановка задачи для libsolv — ⚠ **поведение
+      задокументировано без кода** (§1.3)
+- [ ] `dnf5/` CLI — как API собирается в пользовательское поведение — ⚠ **маппинг
+      «команда dnf5 → аналог alt-pm» запланирован** (§1.3)
 
 **rpm:**
 - [ ] `lib/fsm.cc`, `lib/cpio.cc` — извлечение payload; цель: черновой прототип
-      распаковки RPM → каталог без rpmdb и скриплетов (шаг к этапу C)
+      распаковки RPM → каталог без rpmdb и скриплетов (шаг к этапу C) —
+      ⚠ **поведение задокументировано без кода** (§1.4): lead+header+cpio newc
 - [ ] `lib/psm.cc`, `rpmscript.cc` — где выполняются скриплеты (для политики
-      активации поколения, §1.6 AGENTS.md)
+      активации поколения, §1.6 AGENTS.md) — ⚠ **поведение задокументировано без кода** (§1.4):
+      фазы psm, исполнение rpmscript при активации
 
 **В итоговый отчёт (§9):**
 - [ ] Перенести позиции §2.3 в разделы отчёта (для §8 «Ximper» — с выводом:
