@@ -1,7 +1,7 @@
 # DARKSIDE_RESEARCH_REQUIREMENTS.md
 # Вся информация, которую нужно собрать/решить участнику darkside (трек DISTRO)
-# Основано на DISTRO.md и AGENTS.md
-# Статус: заполняется по мере исследования. Последнее обновление — 2026-10-06.
+# Основано на DISTRO.md, AGENTS.md, STRUCTURE.md и PM.md (ветка orflem, коммит 6d9d268 от 2026-10-07)
+# Статус: заполняется по мере исследования. Последнее обновление — 2026-10-07.
 
 ---
 
@@ -15,14 +15,24 @@
 | §1.4 | libsolv + rpm | ✅ структура каталогов собрана |
 | §1.5 | ALT: mkimage, gear, hasher, mkimage-profiles | ✅ базово собрано (GitHub-мирообразы) |
 | §1.5 | Sisyphus: формат репо, repodata | ✅ проверено на живых зеркалах |
-| §1.5 | Ximper (Etersoft) | ✅ базово собрано (gitlab.eterfund.ru API) |
-| §1.5 | alterator | ⬜ не начато (en.altlinux.org блокирует Anubis) |
-| §1.6 | Ответы на чек-лист | ⚠ частично (2 из 4) |
+| §1.5 | Ximper (Etersoft) | ✅ собрано: сборка = apt+mkimage, рантайм = eepm; **перехода на dnf5 НЕТ** |
+| §1.5 | alterator | ⚠ частично: инсталлятор Ximper построен на alterator (без чтения самого alterator, Anubis) |
+| §1.6 | Ответы на чек-лист | ⚠ частично (2 из 4; п.2 додвинута находкой eepm) |
 
 **Блокеры доступа:**
 - `git.altlinux.org` / `en.altlinux.org` — бот-защита Anubis (PoW). Используем GitHub-мирообразы `altlinux/*`.
 - `libdnf5/solver` — не существует как каталог: солвер лежит в `libdnf5/solv/solver.cpp`.
 - GitHub-мирообраз `altlinux/mkimage` не обновлялся с 2021 г. — актуальный исходник только на git.altlinux.org.
+- **Расхождение документов (новое, 2026-10-07):** `AGENTS.md` (ветка darkside) всё ещё описывает libdnf5 как используемую
+  библиотеку и hash как `sha256(rpm)`, а `PM.md` (ветка orflem, 6d9d268) — Go-стек, dnf5 как референс,
+  hash = H(всех входов). См. §2.4; нужна синхронизация у владельца.
+- **Расхождение №2 (2026-10-07):** AGENTS.md/STRUCTURE.md утверждают «переход ALT-дистрибутивов на DNF5
+  по примеру Ximper Linux» — **не подтверждается** (§1.5): Ximper остался на apt-rpm в сборке,
+  пакетные операции — через eepm (dnf5 лишь backend epm). Поднять у владельца.
+- **Nix-прототип недоступен:** в этом репозитории нет `lib/lang/` и `tests/` (см. `git ls-files`);
+  путь `~/altnix` из AGENTS.md §9 **больше не существует** (уточнено владельцем 2026-10-07) —
+  команда проверки прототипа невалидна. Прототип живёт у orflem: запросить копию/ссылку либо
+  воспроизводить поведение по описаниям PM.md/AGENTS.md.
 
 ---
 
@@ -105,6 +115,11 @@ transaction_callbacks, versionlock_config`.
 состояния — вероятно, JSON — основа для `dnf5 history undo`), `offline.cpp` (offline-транзакции —
 кандидат для механики «активации поколения»), `db/` (хранилище истории), `transaction_merge.cpp`.
 
+> ⚠ **Уточнение (PM.md, ветка orflem, 6d9d268, 2026-10-07):** libdnf5 в сборку alt-pm **не входит** — это
+> референс, поведение изучаем снаружи; верхний слой (repodata, транзакции, history) пишем сами на Go.
+> «Переиспользуем как есть» ниже читать как «изучаем как образец». Через cgo переиспользуются только
+> C-библиотеки: librpm, libsolv, libzstd, liblzma.
+
 #### Вывод «переиспользуем / оборачиваем / пишем с нуля»
 - **Переиспользуем как есть:** `libdnf5` целиком как библиотека (C++): repo-загрузку, solv-солвер,
   transaction/history, rpm-обёртку. Это готовая механика для alt-pm.
@@ -138,6 +153,7 @@ transaction_callbacks, versionlock_config`.
 - **Переиспользуем как есть:** солвер целиком (это и есть libsolv, уже зависимость dnf5).
 - **Оборачиваем:** `pool`+`solv_map` из `libdnf5/solv` — пример, как над ним строиться.
 - **Пишем с нуля:** ничего (не дублируем closure'ами — по архитектуре решает dnf5/libsolv).
+> Подтверждено PM.md (2026-10-07): libsolv используется через cgo — без изменений.
 
 #### rpm-software-management/rpm — https://github.com/rpm-software-management/rpm
 **ФАКТЫ (структура собрана):**
@@ -162,6 +178,7 @@ transaction_callbacks, versionlock_config`.
   `rpmscript` — под политику выполнения скриплетов при активации поколения (§1 архитектуры).
 - **Пишем с нуля:** свой manifest поколения, свои скриплеты-хуки активации (RPM-совместимые,
   но привязанные к FHS-симлинкам), игнор rpmdb как источника истины.
+> Подтверждено PM.md (2026-10-07): `librpm`, `libzstd`, `liblzma` — через cgo; прототип распаковки (§7) — на Go.
 
 | Вопрос | Ответ |
 |--------|-------|
@@ -205,6 +222,10 @@ QUICKSTART (перевод): нужен ALT 10.0+, mkimage, hasher; root дел�
 README: «конфигурация, как и образ — объект постадийной сборки»; метапрофиль → индивидуальный профиль →
 образ; стадии: инициализация профиля, сборка конфигурации, наполнение, сборка образа; фичи vs списки
 пакетов (`*_LISTS`), `*_PACKAGES`.
+`conf.d/README` (переменные пакетов, прочитан 2026-10-07): `THE_PACKAGES`/`THE_LISTS`/`THE_GROUPS`/
+`THE_PACKAGES_REGEXP` (live/main), `COMMON_*` (в т.ч. в install2), `SYSTEM_PACKAGES`
+(⚠ попадает в install2 — осторожно), `STAGE1`/`STAGE2`/`INSTALL2`/`BASE`/`MAIN`/`LIVE_*`,
+`*_KMODULES`; подстановки `$(VAR)` (make) vs `$$(VAR)` (отложенные); цели — mixin'ы.
 - **Вывод:** вся цепочка mkimage-profiles заточена под **APTCONF** (apt-rpm). Это подтверждает:
   свой RPM-MD индекс (§1.6 п.2) — не роскошь, а необходимость для dnf5-пути.
 
@@ -218,11 +239,16 @@ README: «конфигурация, как и образ — объект пос
 - **RPM-MD repodata УЖЕ есть** на зеркале Etersoft:
   `https://updates.etersoft.ru/pub/ALTLinux/Sisyphus/x86_64/repodata/` —
   `repomd.xml` (+ `.asc` — подписан!), `primary.xml.zst`, `filelists.xml.zst`, `other.xml.zst`.
+  - **Формат проверен (2026-10-07):** в repomd.xml на каждую запись — `checksum type="sha256"`
+    **и** `open-checksum`+`open-size` (признак современного createrepo_c / dnf5-совместимого
+    генератора), файлы `*-{primary,filelists,other}.xml.zst` с sha256-именами. Сам инструмент
+    из repomd не идентифицируется.
   - **Вывод:** генератор RPM-MD для Sisyphus у Etersoft **уже работает** (см. §7.2). Наш индекс —
-    либо форк их скрипта, либо свой поверх pkglist/APT. ⬜ Выяснить, чем именно они генерируют (createrepo_c?).
+    либо форк их скрипта, либо свой поверх pkglist/APT. ⬜ Выяснить имя генератора:
+    поискать `createrepo_c`/`gen-repodata` в проектах Etersoft и в `ximper-builder` (§6 п.3).
 
-#### Ximper Linux (Etersoft) — переход на dnf5
-**ФАКТЫ (gitlab.eterfund.ru API):**
+#### Ximper Linux (Etersoft) — «переход на dnf5» НЕ подтверждён
+**ФАКТЫ (gitlab.eterfund.ru API + GitHub, 2026-10-07):**
 - `ximperlinux/ximper-builder` (ветка `main`): `bin/build-distro`, `bin/deploy`, `bin/cleartmp`,
   `bin/gen-apt-conf`, `bin/gen_md5`, `bin/mki-prepare-workdir`, `bin/torrents_*`, `bin/common`.
   README: сборка образов Ximper с DE (gnome, kde, hyprland), опции `--de`, `--nvidia`, `--repos`,
@@ -233,13 +259,85 @@ README: «конфигурация, как и образ — объект пос
 - `ximperlinux/mkimage-profiles` (ветка `next`) — та же структура, что у altlinux.
 - GitHub `Etersoft/XimperLinux` (main, 2024-10) — **пустой** (только `.github/`), живой код в gitlab.eterfund.ru.
 
-> ⚠ **Важное уточнение к гипотезе AGENTS.md:** ximper-builder по-прежнему вращается вокруг
-> **apt.conf/mkimage-profiles**, а не вокруг dnf5-repodata. Их «переход на dnf5» — ⬜ требует
-> отдельной проверки: возможно, dnf5 используется только в рантайме дистрибутива, а сборочный
-> конвейер остался apt-овым. Это меняет ответ «что берём от Ximper».
+**Ключевой вывод (2026-10-07): Ximper = apt-rpm (сборка) + eepm (пакетные операции), а НЕ dnf5.**
 
-#### alterator
-- ⬜ Не начато: `github.com/altlinux/alterator` и `installer` — 404; живой источник на git.altlinux.org (Anubis).
+- **Сборочный конвейер — apt-овый:** `ximper-builder` генерит `apt.conf`/`sources.list`,
+  работает с `mkimage-profiles` (APTCONF-привязка, §1.5 mkimage-profiles).
+- **Пакетные операции в рантайме — через EPM (Etersoft EPM):** метапакет Ximper
+  (`ximperlinux/ximper-metapackage`, `.gear/ximper-metapackage.spec`) требует
+  `eepm eepm-repack erc eget epmgpi` — то есть штатный PM дистрибутива = **epm/eepm**,
+  а не dnf5 напрямую.
+- **`Etersoft/eepm`** (github.com/Etersoft/eepm, AGPL-3.0, bash, версия 3.64.x, активный):
+  - фасад (обёртка) над системным PM: `distr_info` детектит дистро, `set_pm_type` выбирает
+    PM; поддерживаемые бэкенды: `apt-rpm`, `yum-rpm`, `dnf-rpm`/`dnf5-rpm`, `urpm-rpm`,
+    `pacman`, `zypper` и др. (список в `etc/eepm.conf` → `EPM_BACKEND`);
+  - **dnf5 поддерживается как один из бэкендов:** `epm-install` при `dnf-rpm`-бэкенде
+    проверяет `dnf --version | grep -qi dnf5` и переключается на `dnf5-rpm`
+    (также `improve backends list, fix dnf5 support` в changelog) — т.е. их вклад в dnf5:
+    **dnf5 как backend внутри epm**, а не замена apt в сборке;
+  - при `%_vendor == "alt"` spec требует `apt rpm` (`Requires: apt rpm`);
+  - команда `epm play` — установка пакетов с вендор-сайтов (repack deb/appimage/.run → RPM,
+    см. wiki.ximperlinux.ru/ru/eepm/repack); подпакеты `eepm-repack`, `eepm-play`, `eepm-full`.
+- **`ximperlinux/ximper-system-updater`** (GTK4/libadwaita, Go + gotk4, meson, `.gear/`, vendor):
+  - GUI обновлений (система/ядро/Play-приложения); **клиент D-Bus-сервиса `ru.etersoft.EPM`**
+    (system bus; объект `/ru/etersoft/EPM`; интерфейсы `ru.etersoft.EPM.Query`,
+    `ru.etersoft.EPM.Manage`; сигналы на базовом интерфейсе);
+  - структура: `backend/{dbus,eepm,ui,model,pkg,service}`,
+    `service/{update,history,notification,scheduler}_service.go`,
+    `store/` (Redux-подобный UI-state, НЕ пакетный store);
+  - спека `.gear/ximper-system-updater.spec`: `Requires: eepm-dbus`, systemd user unit,
+    автор Roman Alifanov <ximper@altlinux.org>, 0.1.0-alt1 (2026-04-10).
+- **Пакет `eepm-dbus`** — D-Bus system-сервис `ru.etersoft.EPM` (обёртка epm для GUI):
+  исходников **нет** ни в `Etersoft/eepm` (весь tree, grep dbus/daemon/polkit — пусто),
+  ни в открытых проектах gitlab.eterfund (поиск `eepm-dbus` → пусто), ни в packages.altlinux.org
+  (404 на srpm). Вероятно, живёт на git.altlinux.org (Anubis) либо в закрытом репо.
+  ⬜ Запросить у orflem/владельца доступ к исходникам eepm-dbus.
+- **Другие релевантные репо Ximper** (gitlab.eterfund.ru, группа `ximperlinux`, 30 проектов):
+  - `installer-distro-ximper` (ветка **`sisyphus`**): `.gear/`, спека, и
+    `installer-distro-ximper/{alterator-menu/, preinstall.d/, postinstall.d/, installer-steps}` —
+    **инсталлятор Ximper построен на alterator** (alterator-menu + pre/postinstall-скрипты);
+  - `epmgpi` (project id 756) — GTK4/Vala установщик `.rpm`-файлов
+    (страницы: start/review/installing/result/unsupported);
+  - `eepm-play-gui` (форки: ximperlinux, fiersik, Rirusha) — GUI над `epm play`;
+  - `ximper-tools`, `ximperconf` (CLI + D-Bus, vendor godbus/dbus),
+    `tuneit`, `ContenT` (DSL → Bash), `ximper-shell-{panel,dock,osd,notification-center}`,
+    `ready-set-{plugins,service}`, `systemd-presets-ximper`, `installer-feature-nvidia`.
+- DistroWatch (2026-03): Ximper — rolling на базе Sisyphus, «develops a custom package manager
+  called EPM».
+
+> ⚠ **Утверждение AGENTS.md/STRUCTURE.md («переход ALT-дистрибутивов на DNF5 по примеру Ximper»)
+> не подтверждается:** Ximper остался на apt-rpm в сборке, в рантайме использует eepm
+> (dnf5 — лишь опциональный backend epm). Поднять у владельца: либо пересмотреть формулировку,
+> либо уточнить, что именно имелось в виду (может, рантайм-пакеты ставятся через epm+dnf5 на
+> некоторых конфигурациях?).
+
+#### alterator / инсталлятор ALT (по примеру Ximper)
+- Сам alterator не читан: `github.com/altlinux/alterator` и `installer` — 404; живой источник
+  на git.altlinux.org (Anubis).
+- **Прочитан `ximperlinux/installer-distro-ximper` (ветка `sisyphus`, 2026-10-07) — полная
+  картина штатной установки ALT/Ximper:**
+  - спека `installer-distro-ximper.spec` (0.10-alt1, **форк `installer-distro-alt-workstation`**,
+    автор Roman Alifanov): пакеты `stage2` (в live-системе) и `stage3` (в новой системе);
+    ставит в `%_datadir/install2`, `Requires: installer-common-stage2`, `alterator-sysconfig`,
+    `alterator-datetime`, `installer-alterator-pkg`, `alterator-vm`, `alterator-notes` (stage2);
+    `alterator-grub`, `alterator-users`, `alterator-root`, `alterator-luks`,
+    `alterator-net-eth` (stage3);
+  - **`installer-steps` — последовательность шагов установки:** `license`, `datetime`,
+    `pkg-groups`, `vm-ortodox`, `pkg-install`, `installer-preinstall`, `grub`,
+    `installer-network`, `luks`, `release-notes`;
+    (в 0.10 «user creation has been removed from the installation steps» — шаг юзера убран,
+    видимо, после установки);
+  - `alterator-menu/{section,module-order,module-expert}-list` — порядок/экспертность модулей
+    GUI (system, pkg, servers, users, network);
+  - `preinstall.d/80-setup-user-groups` — `roleadd users vmusers` в chroot новой системы;
+  - `postinstall.d/01-remove-installer-desktop-pkgs.sh` — сносит `alterator-luks` из установленной
+    системы (`rpmquery -a` → `rpmi -e`);
+  - `/etc/alterator/pkg-groups.conf`: `expand-description=no` (группы пакетов без описаний).
+- **Вывод:** штатная установка ALT/Ximper = **stage2 (live) → stage3 (в корне новой системы),
+  все модули — alterator**, скрипты хука — `preinstall.d`/`postinstall.d`. Для AltOS это:
+  либо переиспользовать эту среду (поменяв шаги на alt-pm), либо свой QML-инсталлятор
+  (решение владельца §2.4 п.7), но структура шагов (`installer-steps`) — готовый шаблон
+  сценария установки.
 
 ---
 
@@ -248,8 +346,8 @@ README: «конфигурация, как и образ — объект пос
 | № | Вопрос | Источник | Статус |
 |---|--------|----------|--------|
 | 1 | Как устроены `mkimage`-профили? Можно ли собрать минимальную систему без apt-rpm (чистый chroot из RPM)? | DISTRO.md §2.5 | ⚠ Частично: см. §1.5. Профили = conf.d/sub.in/features.in + `APTCONF`. **Без apt-rpm — вопрос открыт:** hasher умеет `hsh-initroot` из RPM, но наполнение профиля настроено под apt. ⬜ Прочитать `mkimage` `config-hasher.mk.in` + `bin/`. |
-| 2 | Формат Sisyphus-репозитория? Генерация repodata? Что сделал Ximper для dnf5? | DISTRO.md §2.5 | ⚠ Частично: формат = бинарный APT-pkglist (§1.5); RPM-MD уже есть у Etersoft (`updates.etersoft.ru/.../repodata/`, подписан). Ximper = обёртка над mkimage-profiles + apt.conf; их вклад в dnf5 ⬜ уточнить. |
-| 3 | Как работает `alterator`, от чего зависит? Реалистичен ли свой инсталлятор поверх alt-pm? | DISTRO.md §2.5 | ⬜ Не начато (Anubis на git.altlinux.org). |
+| 2 | Формат Sisyphus-репозитория? Генерация repodata? Что сделал Ximper для dnf5? | DISTRO.md §2.5 | ✅/⚠ Формат = бинарный APT-pkglist (§1.5); RPM-MD уже есть у Etersoft (`updates.etersoft.ru/.../repodata/`, подписан). **Ximper для dnf5: ничего принципиального — сборка осталась apt-овой, dnf5 есть лишь как backend внутри epm (`EPM_BACKEND=dnf5`); рантайм-операции — через eepm.** Генератор RPM-MD у Etersoft ⬜ (createrepo_c?). |
+| 3 | Как работает `alterator`, от чего зависит? Реалистичен ли свой инсталлятор поверх alt-pm? | DISTRO.md §2.5 | ✅/⚠: сам alterator не читан (Anubis), но **полный сценарий установки Ximper прочитан** (`installer-distro-ximper`, ref=sisyphus): stage2(live)/stage3(новая система), `installer-steps`, alterator-модули, pre/postinstall-хуки (§1.5). Наш путь: либо эта среда поверх alt-pm, либо свой QML-инсталлятор (решение владельца, §2.4 п.7); `installer-steps` — шаблон сценария установки. |
 | 4 | Железный слой: ядро, initrd, модули — что берёт ALT и как собирается? | DISTRO.md §2.5 | ⬜ Не начато. |
 
 ---
@@ -264,6 +362,7 @@ README: «конфигурация, как и образ — объект пос
 | **Разметка диска** | GPT + отдельный ESP, **btrfs с subvolumes** ИЛИ **LVM** | ⬜ Нужно выбрать |
 | **UUID разделов** | Генератор при установке ИЛИ руками в `hardware-conf.alt` | ⬜ Нужно выбрать |
 | **BIOS/UEFI** | Способ установки не определён в `hardware-conf.alt` | ⬜ Нужно определить |
+| **Инструмент btrfs-снапшотов** | snapper / снимки самого alt-pm / cron-скрипт — в `configuration.alt` заявлены `snapshots { frequency = 'daily'; keep = 7; }` без инструмента | ⬜ Нужно выбрать и связать с manifest/generation.toml (§2.4 п.8) |
 
 > **Примечание:** В `hardware-conf.alt` сейчас заглушки: `device = '/dev/disk/by-uuid/'` — пустые UUID.
 
@@ -273,9 +372,11 @@ README: «конфигурация, как и образ — объект пос
 
 | Проблема | Описание | Действие darkside |
 |----------|----------|-------------------|
-| `fileSystems` дублирование | Задаётся и в `hardware-conf.alt`, и в `configuration.alt` | Развести: где что задаётся? |
+| `fileSystems` дублирование | Задаётся и в `hardware-conf.alt`, и в `configuration.alt` | Развести: факт (устройства, UUID, fsType) → `hardware-conf.alt`, политика (mountOptions, snapshots) → `configuration.alt` |
 | UUID разделов | Не определены в `hardware-conf.alt` | Определить схему (см. 2.1) |
 | Способ установки | BIOS/UEFI, GRUB/системный загрузчик не заданы | Определить (см. 2.1) |
+| Имена пакетов в `configuration.alt` | `system.packages = [ base, systemd, grub ]`, `kernel = pkgs.linux-zen`, `bootloader.type = pkgs.grub`, `displayManager.type = pkgs.sddm` — таких пакетов нет (AGENTS.md §5) | Для индекса (§6 п.3) нужны реальные имена пакетов ALT: сверить список черновика с p11/Sisyphus |
+| Разнобой `;` после блоков | Есть блоки и с `;`, и без: без — `filesystem`, `displayManager`, `sudo`, `custom`, `cpu`, `gpu`; с — `bootloader`, `desktop` и др. | Сверить с грамматикой (вопрос PM); до этого черновики могут не проходить полный прогон |
 
 
 ### 2.3 Позиции владельца, зафиксированные в обсуждении (2026-10-06)
@@ -288,13 +389,31 @@ README: «конфигурация, как и образ — объект пос
 
 ---
 
+### 2.4 Новые решения трека PM (PM.md, ветка orflem, коммит 6d9d268, 2026-10-07)
+
+> Появились после создания этого документа. Отражены в §1.3, §1.4, §3, §4, §6, §7; здесь — свод.
+
+| № | Решение (утверждено владельцем) | Следствие для darkside / трека DISTRO |
+|---|--------------------------------|----------------------------------------|
+| 1 | **Язык реализации — Go** (alt-pm, парсер `.alt`, модульная система); C++ в проекте не используется | Прототипы (распаковка RPM и т.п.) — на Go; dnf5/rpm читать как «поведение для воспроизведения», а не как API для вызова |
+| 2 | **dnf5/libdnf5 — референс, не библиотека:** верхний слой (repodata, транзакции, history) — своя реализация на Go по образцу libdnf5 | Вывод §1.3 «переиспользуем libdnf5» устарел → «изучаем снаружи»; структурные факты §1.3 остаются картой для проектирования своего слоя. **Расхождение с AGENTS.md — поднять у владельца (§0)** |
+| 3 | **cgo → C-библиотеки:** librpm, libsolv, libzstd, liblzma | Подтверждает §1.4: приоритет чтения rpm — `fsm`, `cpio`, подписи, `rpmvercmp` |
+| 4 | **Hash = H(всех входов)** (не sha256(rpm)): sha256 → 160 бит → base32 (32 символа, в стиле nix); канонизация TOML; дата/время в путь не входят | Формат store-пути `@sha256(rpm)` из §4 п.2 этого документа устарел (см. §4); при импорте RPM вход — вырожденный случай (файл RPM) |
+| 5 | **Substitution-свойство:** путь известен до сборки → **бинарное зеркало AltOS в РФ** (замена недоступного cache.nixos.org) | Пересекается с §6 п.3 (индекс): зеркало хостит готовые store-пути — учитывать при дизайне каталога/repodata |
+| 6 | **Три роли — три формата:** `.alt` — человек; TOML — паспорта сборок `alt/builds/<name-ver-iter@hash>.toml` и поколения `alt/generations/<N>/generation.toml`; JSON — lock'и (`alt.lock`, не `flake.lock`) | Образ/инсталлятор/индекс должны читать и генерировать эти пути; `alt.lock` вместо `flake.lock` в проектных репо |
+| 7 | **Свой GUI-инсталлятор — QML/Quickshell** (опыт владельца, JES); **bash** — CLI `alt` и скриплеты активаций (личная зона владельца) | §1.6 п.3: alterator больше не главный кандидат; сам инсталлятор — зона владельца, darkside исследует alterator как опцию/среду установки |
+| 8 | **Спека этапа C:** поля `build-version.toml`, схема `generation.toml`, правила FHS-симлинков (прежний manifest `{rpm_txn, store_paths, config_hash, timestamp}` сменился) | Обновлено в §3; индекс и образ сверяться с этими схемами |
+
+---
+
 ## 3. ЗАВИСИМОСТИ ОТ ТРЕКА PM (orflem)
 
 ### То, что darkside должен знать/ждать от orflem
 
 | Этап PM | Что выдаёт | Когда нужно DISTRO |
 |---------|------------|-------------------|
-| **Этап C (alt-pm)** | Прототип alt-pm: распаковка RPM в `/alt/store`, активация поколений, манифест | Пункты 4–6 плана DISTRO (образ, инсталлятор, загрузчик) начинаются **после** прототипа alt-pm |
+| **PM.md (ветка orflem, 6d9d268)** | Актуальные решения: Go-стек, семантика hash (§1.2), три формата (`.alt`/TOML/JSON), инсталлятор QML/Quickshell | **Нужен сразу** — устаревшие данные ещё в AGENTS.md (см. §2.4) |
+| **Этап C (alt-pm)** | Прототип alt-pm (на Go): распаковка RPM в `/alt/store`, активация поколений, `build-version.toml` / `generation.toml` | Пункты 4–6 плана DISTRO (образ, инсталлятор, загрузчик) начинаются **после** прототипа alt-pm |
 | **Этап B (модульная система)** | Схема конфигурации (опции: `general`, `system`, `env`, `services`, `users`, `experimentals`, `OS`, `alt.gc`) | Для понимания, как конфигурация маппится в пакеты |
 | **IR / контракт** | Спека IR и схема конфигурации (фиксируется документом до кода) | Нужен для понимания формата конфигурации |
 
@@ -307,11 +426,11 @@ README: «конфигурация, как и образ — объект пос
 
 ## 4. АРХИТЕКТУРНЫЕ ПРИНЦИПЫ (для контекста при исследовании)
 
-Из AGENTS.md §1 (зафиксировано владельцем):
+Из AGENTS.md §1 и PM.md §1.1–1.2 (ветка orflem, 2026-10-07; расхождения — §2.4):
 
 1. **Системная база — RPM от ALT** (ядро, systemd, драйверы, firmware). Собирается штатными инструментами ALT (`mkimage`, `gear`, `hasher`, `alterator`). Установка/обновление — через alt-pm.
 
-2. **Хранилище — `/alt/store`.** Пакет = каталог `название-версия-иттерация@sha256(rpm)`. Hash = sha256 RPM-файла (или payload). `@` — безопасный разделитель.
+2. **Хранилище — `/alt/store`.** Пакет = каталог `название-версия-иттерация@хеш`. Hash = H(всех входов): sha256 → 160 бит → base32 (32 символа) — по PM.md §1.2 (в AGENTS.md ещё указан `sha256(rpm)` — см. §2.4). `@` — безопасный разделитель.
 
 3. **Софт в FHS — через симлинки.** Активация поколения материализует симлинки `/usr/...` → `/alt/store/...`. Совместимость с императивным ALT.
 
@@ -319,11 +438,15 @@ README: «конфигурация, как и образ — объект пос
 
 5. **Откаты:** Store — поколения (атомарно). RPM — dnf5 history (best-effort) + btrfs-снапшоты. Единый manifest: `{ rpm_txn, store_paths, config_hash, timestamp }`.
 
-6. **Скриплеты (%post и т.п.)** выполняются при **активации поколения** (когда FHS уже готов). Политика: системный базовый слой — выполняем; userland — игнорируем или sandbox.
+6. **Скриплеты (%post и т.п.)** выполняются при **активации поколения** (когда FHS уже готов). Политика: системный базовый слой — выполняем; userland — игнорируем или sandbox. Реализация скриплетов и CLI `alt` — bash, личная зона владельца (PM.md §1.1).
 
 7. **ABI-риск снят:** userland — те же ALT-пакеты из того же канала → всё собрано против одного glibc. Смешивание p11 + Sisyphus запрещено.
 
 8. **Каналы как входы флейка:** `alt-stable` (p11), `alt-unstable` (Sisyphus), `repo-flathub`.
+
+9. **Substitution и зеркало:** путь известен до сборки; бинарное зеркало AltOS в РФ заменяет недоступный cache.nixos.org (PM.md §1.2).
+
+10. **Форматы записей:** TOML — паспорта сборок и поколения (`alt/builds/`, `alt/generations/`), JSON — lock'и (`alt.lock`); `.alt` — единственный человекописный язык (PM.md §1.2).
 
 ---
 
@@ -375,16 +498,18 @@ README: «конфигурация, как и образ — объект пос
 ### Исследование (ТЕКУЩИЙ ЭТАП)
 1. ⚠ **Отчёт по §2 (репозитории):** «переиспользуем / оборачиваем / пишем с нуля» — заполнено для
    dnf5, libsolv, rpm, mkimage/gear/hasher/mkimage-profiles, Sisyphus, Ximper (§1.3–1.5);
-   осталось: Nix (§1.1–1.2), alterator, железный слой.
-2. ⚠ **Выводы по Ximper/dnf5:** собрано (§1.5) — но гипотеза «переход на dnf5» не подтверждена
-   (генерится apt.conf). ⬜ Уточнить, что реально делает Ximper для dnf5.
+   осталось: Nix (§1.1–1.2), alterator (частично — найден installer-distro-ximper), железный слой.
+2. ⚠ **Выводы по Ximper/dnf5:** ✅ собрано (§1.5): **Ximper НЕ переходил на dnf5** — сборка apt-овая,
+   рантайм через eepm (dnf5 лишь backend epm), инсталлятор на alterator. ⬜ Поднять у владельца
+   расхождение с формулировкой AGENTS.md/STRUCTURE.md.
 
 ### Этап D — сборка дистрибутива (ПОСЛЕ этапа C PM)
 3. ⬜ **Индекс:** свой генератор repodata из репозиториев ALT
-   (данные: RPM-MD у Etersoft уже есть — решить: форк их генератора vs свой поверх APT-pkglist)
+   (данные: RPM-MD у Etersoft уже есть — решить: форк их генератора vs свой поверх APT-pkglist;
+   учесть substitution-зеркало из §2.4 п.5)
 4. ⬜ **Сборка образа:** `mkimage` + `gear` + `hasher`
    (ключевой вопрос: обход apt-rpm при наполнении — см. §1.6 п.1)
-5. ⬜ **Инсталлятор:** `alterator` или свой
+5. ⬜ **Инсталлятор:** свой (QML/Quickshell — решение владельца, §2.4 п.7) либо alterator как среда установки (§1.6 п.3)
 6. ⬜ **Загрузчик и разметка диска** (решения из §2.1 этого документа)
 
 > Зависимости: пункт 3 можно начинать **сейчас**; пункты 4–6 — после прототипа alt-pm (этап C, PM.md).
@@ -404,10 +529,20 @@ README: «конфигурация, как и образ — объект пос
 - [ ] Изучить `dnf5/`: CLI как пример использования — ⬜
 - [x] Изучить `openSUSE/libsolv`: формат задачи, маппинг Requires/Provides — ✅ структура src/ собрана (§1.4)
 - [x] Изучить `rpm-software-management/rpm`: формат RPM, извлечение payload, скриплеты — ✅ ключевые файлы: fsm, psm, rpmscript, cpio (§1.4); прототип распаковки — ⬜
-- [x] **Изучить git.altlinux.org:** `mkimage`, `gear`, `hasher` — ✅ через GitHub-мирообразы (§1.5); `alterator` — ⬜ (Anubis)
+- [x] **Изучить git.altlinux.org:** `mkimage`, `gear`, `hasher` — ✅ через GitHub-мирообразы (§1.5); `alterator` — ⬜ (Anubis), но найден пример инсталлятора `installer-distro-ximper` (§1.5)
 - [x] **Изучить Sisyphus:** формат репозитория, генерация repodata — ✅ проверено на зеркалах (§1.5)
-- [x] **Изучить Ximper/dnf5:** что готово, что можно взять — ✅ базово (§1.5); уточнение про dnf5 — ⬜
-- [ ] **Ответить на 4 вопроса чек-листа** (§1.6) — ⚠ 2 из 4 частично
+- [x] **Изучить Ximper/dnf5:** что готово, что можно взять — ✅ собрано (§1.5): сборка apt-овая, рантайм = eepm, dnf5 лишь backend epm; ⬜ поднять расхождение с AGENTS.md у владельца
+- [ ] **Ответить на 4 вопроса чек-листа** (§1.6) — ⚠ п.2 и п.3 додвинуты (§1.5); п.1 и п.4 ⬜
+- [x] Прочитать обновлённый `PM.md` (ветка orflem, 6d9d268): Go-стек, семантика hash, три форматы, инсталлятор — ✅ внесено в §2.4
+- [ ] Сверить расхождение `AGENTS.md` ↔ `PM.md` (libdnf5-библиотека vs референс, формат hash) — поднять у владельца (§0)
+- [ ] **Поднять у владельца:** формулировка «переход ALT на DNF5 по Ximper» (AGENTS.md/STRUCTURE.md) не подтверждается (§1.5) — пересмотреть либо уточнить смысл
+- [ ] **Запросить исходники `eepm-dbus`** (D-Bus-сервис `ru.etersoft.EPM`) — нет ни в Etersoft/eepm, ни в открытых проектах (§1.5)
+- [x] **Дочитать `installer-distro-ximper`** (gitlab.eterfund, ref=sisyphus): `installer-steps`, `preinstall.d/`, `postinstall.d/`, `alterator-menu/` — ✅ прочитано (§1.5, altorater)
+- [ ] Разобрать `mkimage-profiles` детально (`features.in/`, `sub.in/`; `conf.d/README` уже прочитан) — позиция владельца (§2.3 п.2): точки врезки под декларативный AltOS
+- [ ] Выяснить, чем Etersoft генерирует RPM-MD (createrepo_c?) — решить форк vs свой генератор (§6 п.3)
+- [ ] Определить инструмент btrfs-снапшотов и его связь с generation.toml (§2.1)
+- [ ] Сверить реальные имена пакетов ALT из `configuration.alt` (base, grub, linux-zen, sddm) с p11/Sisyphus (§2.2)
+- [ ] Запросить у orflem копию/ссылку на Nix-прототип (`~/altnix` больше не существует — AGENTS.md §9 устарел)
 
 #### Детализация задач чтения кода (что именно читать)
 
@@ -419,7 +554,7 @@ README: «конфигурация, как и образ — объект пос
 **dnf5 (дочитать):**
 - [ ] `libdnf5/rpm/package.cpp`, `rpm_signature.cpp` — NEVRA-модель, проверка подписей
 - [ ] `libdnf5/transaction/transaction_history.cpp`, `transaction_sr.cpp`, `offline.cpp` —
-      история, сериализация (кандидат в manifest поколения), offline-транзакции
+      история, сериализация (кандидат в `generation.toml`, §2.4 п.8), offline-транзакции
       (кандидат в механизм активации поколения)
 - [ ] `libdnf5/solv/solver.cpp` — постановка задачи для libsolv
 - [ ] `dnf5/` CLI — как API собирается в пользовательское поведение
@@ -431,14 +566,25 @@ README: «конфигурация, как и образ — объект пос
       активации поколения, §1.6 AGENTS.md)
 
 **В итоговый отчёт (§9):**
-- [ ] Перенести позиции §2.3 в разделы отчёта (для §8 «Ximper» — с оговоркой
-      про неподтверждённый dnf5-переход)
+- [ ] Перенести позиции §2.3 в разделы отчёта (для §8 «Ximper» — с выводом:
+      сборка осталась apt-овой, dnf5 лишь backend epm, §1.5)
+
+**Ximper/eepm (дочитать):**
+- [ ] `Etersoft/eepm` `bin/distr_info`, `bin/epm-*` — как выбирается PMTYPE, как устроен
+      backend-слой (референс для «обёртки над dnf5» в alt-pm, §1.5)
+- [x] `ximperlinux/installer-distro-ximper` (ref=sisyphus): `installer-steps`,
+      `preinstall.d/`, `postinstall.d/`, `alterator-menu/` — ✅ полный сценарий установки
+      прочитан и зафиксирован (§1.5, alterator)
+- [ ] `ximperlinux/ximper-system-updater` `backend/dbus`, `service/` — контракт
+      D-Bus `ru.etersoft.EPM` (Query/Manage) — если свой GUI-инсталлятор/центр обновлений
+      будет говорить с alt-pm через D-Bus (§2.4 п.7)
 
 ### Решения (принять и зафиксировать в документации)
 - [ ] Выбрать загрузчик: GRUB vs systemd-boot
 - [ ] Выбрать разметку: btrfs subvolumes vs LVM
 - [ ] Выбрать схему UUID: генератор при установке vs ручной ввод
 - [ ] Определить BIOS/UEFI стратегию
+- [ ] Согласовать с владельцем: инсталлятор — QML/Quickshell vs alterator (§1.6 п.3, §2.4 п.7)
 - [ ] Развести `fileSystems` между `hardware-conf.alt` и `configuration.alt`
 
 ### Документация
@@ -452,6 +598,8 @@ README: «конфигурация, как и образ — объект пос
 
 | Ресурс | Ссылка / Путь | Примечание |
 |--------|---------------|------------|
+| Ветки этого репо | `darkside` (текущая), `orflem` (актуальный PM.md), `main` | remote: `gitlab.com/orflem/altos` |
+| PM.md (ветка orflem) | коммит `6d9d268` «new info about package manager» от 2026-10-07 | новые решения: Go, hash §1.2, три форматы, QML-инсталлятор → §2.4 |
 | NixOS/nix | https://github.com/NixOS/nix | не начато |
 | NixOS/nixpkgs | https://github.com/NixOS/nixpkgs | не начато |
 | dnf5 | https://github.com/rpm-software-management/dnf5 | структура собрана |
@@ -482,10 +630,10 @@ README: «конфигурация, как и образ — объект пос
 ### Пишем с нуля:
 
 ## 3. dnf5 / libdnf5
-### Переиспользуем как есть:
+### Переиспользуем как есть: (пусто — dnf5 = референс, §2.4 п.2)
 ### Оборачиваем:
-### Пишем с нуля:
-### Публичное API (include/libdnf5): что доступно
+### Пишем с нуля: верхний слой (repodata, транзакции, history) на Go — по образцу libdnf5
+### Публичное API (include/libdnf5): что доступно как образец
 
 ## 4. libsolv
 ### Переиспользуем как есть:
