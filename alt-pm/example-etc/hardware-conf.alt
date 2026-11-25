@@ -1,0 +1,60 @@
+# /etc/altos/hardware-conf.alt
+# Дескриптор платформы: железо, целевой ABI, ядро, PID 1 и драйвер генерации сервисов
+
+let [ config, strata, lib, ... ] in:
+{
+  target = {
+    arch = "x86_64";
+    abi = {
+      os = "linux";    # linux | darwin (в перспективе)
+      libc = "gnu";    # gnu | musl
+    };
+  };
+
+  hardware = {
+    cpu = {
+      vendor = "amd";
+      microcode = true;
+    };
+    gpu = {
+      vendor = "amd";
+      driver = "amdgpu";
+    };
+  };
+
+  boot = {
+    kernel = {
+      package = strata.nix.packages.linuxZen;
+      initrdModules = [ "nvme" "xhci_pci" "ahci" "usbhid" "usb_storage" "sd_mod" "btrfs" ];
+      kernelModules = [ "kvm-amd" "amdgpu" ];
+      extraModulePackages = [];
+    };
+
+    # Выбор PID 1 и генератора сервисов под него (runit / systemd)
+    pid1 = {
+      type = "runit"; # "runit" | "systemd"
+      package = strata.nix.packages.runit;
+      generator = ./generators/runit.gen;
+      serviceDir = "/etc/sv";
+      activeDir = "/run/altos/service";
+    };
+  };
+
+  fileSystems."/" = {
+    device = "/dev/disk/by-uuid/REPLACE_WITH_ROOT_UUID";
+    fsType = "btrfs";
+    options = [ "subvol=@" "compress=zstd" "noatime" "space_cache=v2" ];
+  };
+
+  fileSystems."/boot" = {
+    device = "/dev/disk/by-uuid/REPLACE_WITH_EFI_UUID";
+    fsType = "vfat";
+    options = [ "fmask=0077" "dmask=0077" ];
+  };
+
+  swapDevices = [
+    # { device = "/dev/disk/by-uuid/REPLACE_WITH_SWAP_UUID"; }
+  ];
+
+  networking.useDHCP = true;
+}

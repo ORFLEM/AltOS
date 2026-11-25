@@ -167,7 +167,11 @@ func irJSON(t *testing.T, src string) string {
 	if len(errs) > 0 {
 		t.Fatalf("исходник не валиден: %v", errs)
 	}
-	out, err := json.Marshal(EmitIR(mod))
+	entries := EmitIR(mod)
+	for i := range entries {
+		entries[i].Pos = ""
+	}
+	out, err := json.Marshal(entries)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -919,10 +919,12 @@ type Validator struct {
 	quiet     bool
 	ast       bool
 	noImports bool
-	jsonDir   string // если не пусто — писать AST в JSON для других бинарников
+	jsonDir   string // если не пусто — писать AST в JSON для других бинарников[cite: 6]
+	visiting  map[string]bool
 	visited   map[string]bool
 	failed    bool
 }
+
 
 func (v *Validator) report(path, msg string) {
 	v.failed = true
@@ -937,10 +939,18 @@ func (v *Validator) check(path string, top bool) {
 		v.report(path, err.Error())
 		return
 	}
+	if v.visiting[abs] {
+		v.report(abs, "обнаружен цикл импортов: "+path)
+		return
+	}
 	if v.visited[abs] {
 		return
 	}
-	v.visited[abs] = true
+	v.visiting[abs] = true
+	defer func() {
+		v.visiting[abs] = false
+		v.visited[abs] = true
+	}()
 
 	data, err := os.ReadFile(abs)
 	if err != nil {

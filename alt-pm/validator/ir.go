@@ -29,14 +29,22 @@ type IREntry struct {
 	Pos   string `json:"pos,omitempty"`
 }
 
-// EmitIR сводит AST модуля в плоскую карту записей.
+// EmitIR сводит AST модуля в плоскую карту записей[cite: 5].
 func EmitIR(mod *Node) []IREntry {
 	var out []IREntry
 	if mod.Header != nil {
 		if mod.Header.Name != "" {
-			out = append(out, IREntry{Path: "_let." + mod.Header.Name, Value: mod.Header.Names})
+			out = append(out, IREntry{
+				Path:  "_let." + mod.Header.Name,
+				Value: mod.Header.Names,
+				Pos:   mod.Header.Pos,
+			})
 		} else {
-			out = append(out, IREntry{Path: "_header", Value: mod.Header.Names})
+			out = append(out, IREntry{
+				Path:  "_header",
+				Value: mod.Header.Names,
+				Pos:   mod.Header.Pos,
+			})
 		}
 	}
 	return append(out, flattenEntries("", mod.Attrs)...)
@@ -49,28 +57,45 @@ func joinPath(prefix, name string) string {
 	return prefix + "." + name
 }
 
-// flattenEntries сводит записи набора в entries с учётом префикса.
+// flattenEntries сводит записи набора в entries с учётом префикса[cite: 5].
 func flattenEntries(prefix string, entries []*Node) []IREntry {
 	var out []IREntry
 	for _, e := range entries {
 		switch e.Type {
 		case "assign":
+			pos := e.Pos
+			if pos == "" && e.Body != nil {
+				pos = e.Body.Pos
+			}
 			out = append(out, IREntry{
 				Path:  joinPath(prefix, e.Dotted),
 				Value: irValue(e.Body),
+				Pos:   pos,
 			})
 		case "section":
-			out = append(out, flattenEntries(joinPath(prefix, e.Dotted), e.Body.Attrs)...)
+			if e.Body != nil {
+				out = append(out, flattenEntries(joinPath(prefix, e.Dotted), e.Body.Attrs)...)
+			}
 		case "let":
 			name := e.Name
 			if name == "" {
 				name = "args"
 			}
-			out = append(out, IREntry{Path: "_let." + joinPath(prefix, name), Value: e.Names})
+			out = append(out, IREntry{
+				Path:  "_let." + joinPath(prefix, name),
+				Value: e.Names,
+				Pos:   e.Pos,
+			})
 		default:
-			// выражение-запись (with/лямбда как самостоятельная запись) —
-			// редкий случай; эмитим под служебным именем.
-			out = append(out, IREntry{Path: joinPath(prefix, "$expr"), Value: irValue(e)})
+			pos := e.Pos
+			if pos == "" && e.Body != nil {
+				pos = e.Body.Pos
+			}
+			out = append(out, IREntry{
+				Path:  joinPath(prefix, "$expr"),
+				Value: irValue(e),
+				Pos:   pos,
+			})
 		}
 	}
 	return out
