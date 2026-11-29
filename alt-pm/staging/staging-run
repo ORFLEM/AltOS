@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Trusted Linux staging runner. Not a security sandbox.
+set -euo pipefail
+if [[ $# != 4 ]]; then echo 'usage: staging-run ROOT CACHE TOOLS BACKEND' >&2; exit 2; fi
+if [[ $EUID != 0 ]]; then echo 'staging requires root (no implicit sudo)' >&2; exit 1; fi
+root=$1; cache=$2; tools=$3; backend=$4
+for p in "$root" "$cache" "$tools"; do
+  [[ $p == /* && $p != / && -d $p && $(realpath -e -- "$p") == "$p" ]] || { echo "invalid staging path: $p" >&2; exit 1; }
+done
+for p in "$cache" "$tools" "$backend"; do
+  [[ $p != "$root" && $p != "$root/"* && $root != "$p/"* ]] || { echo 'overlapping staging paths' >&2; exit 1; }
+done
+[[ -f $backend && -x $backend ]] || exit 1
+[[ $cache != "$tools" && $cache != "$tools/"* && $tools != "$cache/"* ]] || { echo 'overlapping cache/tools' >&2; exit 1; }
+# Mount targets must be empty before mounting; never hide existing content.
+for d in dev proc sys tmp var/tmp; do
+  if [[ -d $root/$d && -n $(find "$root/$d" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
+    echo "nonempty bootstrap directory: $d" >&2; exit 1
+  fi
+done
+# Generic bootstrap safety checks; backend validates its own metadata.
+# Reject symlinks, special files and writable/unowned entries before mounting.
+entries=$(mktemp)
+trap 'rm -f -- "$entries"' EXIT
+find "$root" -mindepth 1 -print0 > "$entries"
+while IFS= read -r -d '' entry; do
+  [[ ! -L $entry && ( -d $entry || -f $entry ) ]] || { echo "unsafe staging entry: $entry" >&2; exit 1; }
+  [[ $(stat -c %u -- "$entry") == 0 ]] || { echo "unowned staging entry: $entry" >&2; exit 1; }
+  mode=$(stat -c %a -- "$entry")
+  if (( (8#$mode & 0022) != 0 )) && [[ $entry != "$root/tmp" && $entry != "$root/var/tmp" ]]; then
+    echo "writable staging entry: $entry" >&2; exit 1
+  fi
+  if [[ -f $entry && $(stat -c %h -- "$entry") != 1 ]]; then echo "hardlinked staging entry: $entry" >&2; exit 1; fi
+done < "$entries"
+rm -f -- "$entries"
+trap - EXIT
+[[ $(stat -c %u -- "$root") == 0 ]] || { echo 'staging root must be root-owned' >&2; exit 1; }
+# Refuse existing mounts beneath the target (including a mounted target).
+if findmnt -rn -o TARGET | awk -v r="$root" '$0==r || index($0,r"/")==1 {found=1} END {exit !found}'; then
+  echo 'staging root contains an existing mount' >&2; exit 1
+fi
+# Preserve host PATH for native tools; target scripts get conventional paths first.
+export PATH="/usr/bin:/usr/sbin:/bin:/sbin:$PATH"
+if [[ -z ${SSL_CA_CERT_FILE:-} ]]; then
+  for p in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
+    if [[ -r $p ]]; then export SSL_CA_CERT_FILE=$p; break; fi
+  done
+fi
+if [[ -z ${SSL_CA_CERT_PATH:-} && -d /etc/ssl/certs ]]; then export SSL_CA_CERT_PATH=/etc/ssl/certs; fi
+exec unshare --mount --propagation private -- bash -c '
+  set -euo pipefail
+  root=$1; backend=$2
+  install -d -m 0755 "$root/dev" "$root/proc" "$root/sys" "$root/var"
+  install -d -m 1777 "$root/tmp" "$root/var/tmp"
+  mount -t tmpfs -o mode=0755,nosuid tmpfs "$root/dev"
+  for spec in "null 1 3" "zero 1 5" "full 1 7" "random 1 8" "urandom 1 9" "tty 5 0"; do
+    read -r name major minor <<< "$spec"
+    mknod -m 666 "$root/dev/$name" c "$major" "$minor"
+  done
+  ln -s /proc/self/fd "$root/dev/fd"
+  ln -s fd/0 "$root/dev/stdin"; ln -s fd/1 "$root/dev/stdout"; ln -s fd/2 "$root/dev/stderr"
+  mount -t proc -o ro,nosuid,nodev,noexec proc "$root/proc"
+  mount -t sysfs -o ro,nosuid,nodev,noexec sysfs "$root/sys"
+  # Mounts disappear when the namespace has no remaining processes.
+  exec "$backend"
+' staging "$root" "$backend"

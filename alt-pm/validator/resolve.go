@@ -42,14 +42,17 @@ type AltPaths struct {
 }
 
 type BuildPlan struct {
-	Paths         AltPaths            `json:"paths"`
-	TargetOS      string              `json:"targetOs"`
-	TargetLibc    string              `json:"targetLibc"`
-	Pid1          Pid1Spec            `json:"pid1"`
+	Paths         AltPaths               `json:"paths"`
+	TargetArch    string                 `json:"targetArch,omitempty"`
+	KernelVariant string                 `json:"kernelVariant,omitempty"`
+	InitrdModules []string               `json:"initrdModules,omitempty"`
+	TargetOS      string                 `json:"targetOs"`
+	TargetLibc    string                 `json:"targetLibc"`
+	Pid1          Pid1Spec               `json:"pid1"`
 	Strata        map[string]StratumSpec `json:"strata"`
-	Managers      map[string]string   `json:"managers"`
-	PackagesByMgr map[string][]string `json:"packagesByMgr"`
-	Services      []ServiceIR         `json:"services"`
+	Managers      map[string]string      `json:"managers"`
+	PackagesByMgr map[string][]string    `json:"packagesByMgr"`
+	Services      []ServiceIR            `json:"services"`
 }
 
 func Resolve(stratasIR, hwIR, cfgIR []IREntry) (*BuildPlan, []error) {
@@ -72,10 +75,7 @@ func Resolve(stratasIR, hwIR, cfgIR []IREntry) (*BuildPlan, []error) {
 		Strata:        map[string]StratumSpec{},
 		Managers:      map[string]string{},
 		PackagesByMgr: map[string][]string{},
-		Pid1: Pid1Spec{
-			ServiceDir: "/etc/sv",
-			ActiveDir:  "/run/altos/service",
-		},
+		Services:      []ServiceIR{},
 	}
 
 	// Отслеживаем уже заданные ключи для выявления повторных объявлений и конфликтов.
@@ -153,6 +153,20 @@ func Resolve(stratasIR, hwIR, cfgIR []IREntry) (*BuildPlan, []error) {
 			spec.LocalCache = cacheVal
 			plan.Strata[sName] = spec
 
+		case strings.HasPrefix(e.Path, "stratas.") && strings.HasSuffix(e.Path, ".mirrors"):
+			name := extractMiddle(e.Path, "stratas.", ".mirrors")
+			vals, ok := stringList(e.Value)
+			if !ok || len(vals) == 0 {
+				addErr(e.Pos, e.Path, "expected nonempty mirror list")
+				continue
+			}
+			if !recordOnce(seenStrataField, e.Path, e.Pos, vals) {
+				continue
+			}
+			spec := plan.Strata[name]
+			spec.Name = name
+			spec.Mirrors = vals
+			plan.Strata[name] = spec
 		case strings.HasPrefix(e.Path, "managers."):
 			mgr := strings.TrimPrefix(e.Path, "managers.")
 			sName, ok := e.Value.(string)
@@ -183,6 +197,22 @@ func Resolve(stratasIR, hwIR, cfgIR []IREntry) (*BuildPlan, []error) {
 	// 2. Парсим hardware-conf.alt
 	for _, e := range hwIR {
 		switch e.Path {
+		case "target.arch":
+			plan.TargetArch, _ = e.Value.(string)
+			if plan.TargetArch == "" {
+				addErr(e.Pos, e.Path, "expected architecture")
+			}
+		case "boot.kernel.variant":
+			plan.KernelVariant, _ = e.Value.(string)
+			if plan.KernelVariant == "" {
+				addErr(e.Pos, e.Path, "expected kernel variant")
+			}
+		case "boot.kernel.initrdModules":
+			var ok bool
+			plan.InitrdModules, ok = stringList(e.Value)
+			if !ok {
+				addErr(e.Pos, e.Path, "expected module list")
+			}
 		case "target.abi.os":
 			if v, ok := e.Value.(string); ok {
 				recordOnce(seenHWField, e.Path, e.Pos, v)
@@ -383,4 +413,23 @@ func toBool(v any) (bool, bool) {
 
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+}
+
+// ResolveUnified accepts evaluated configuration without filename conventions.
+func ResolveUnified(ir []IREntry) (*BuildPlan, []error) { return Resolve(ir, ir, ir) }
+
+func stringList(v any) ([]string, bool) {
+	a, ok := v.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := []string{}
+	for _, x := range a {
+		s, ok := x.(string)
+		if !ok || s == "" {
+			return nil, false
+		}
+		out = append(out, s)
+	}
+	return out, true
 }

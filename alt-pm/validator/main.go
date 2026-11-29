@@ -7,12 +7,12 @@
 //     записи набора завершаются «;» — между записями обязательна,
 //     перед «}» последнюю можно опустить
 //   - строки-четыре вида (матрица: кавычки × переменные × строки):
-//       '...'      однострочная, без переменных
-//       "..."      однострочная, с интерполяцией ${}
-//       '''...'''  многострочная, без переменных (удобно для скриптов)
-//       "\"\"\"...\"\"\"  многострочная, с интерполяцией
+//     '...'      однострочная, без переменных
+//     "..."      однострочная, с интерполяцией ${}
+//     ”'...”'  многострочная, без переменных (удобно для скриптов)
+//     "\"\"\"...\"\"\"  многострочная, с интерполяцией
 //     Интерполяция ${...}: имя, путь.по.атрибутам или команда —
-//     ${bash: ./script.sh} (путь) либо ${bash: ''' скрипт '''} (инлайн).
+//     ${bash: ./script.sh} (путь) либо ${bash: ”' скрипт ”'} (инлайн).
 //     Семантика exec (утверждено владельцем): alt-pm выполняет команду
 //     ТОЛЬКО при изменении alt.lock и только с warning.
 //   - голые слова (строки; идентификаторы из шапки — переменные)
@@ -32,15 +32,17 @@
 // Семантические проверки (схема опций, этап B) — НЕ входят в прототип.
 //
 // Использование:
-//   go run main.go file.alt            валидация
-//   go run main.go -ast file.alt       валидация + AST в JSON
-//   go run main.go -no-imports f.alt   без рекурсивной проверки импортов
-//   go run main.go -quiet f.alt        только код возврата (0 — ок, 1 — ошибки)
-//   go run main.go -json out f.alt     записать AST в out/<имя>.json для
-//                                       других бинарников alt-pm
+//
+//	go run main.go file.alt            валидация
+//	go run main.go -ast file.alt       валидация + AST в JSON
+//	go run main.go -no-imports f.alt   без рекурсивной проверки импортов
+//	go run main.go -quiet f.alt        только код возврата (0 — ок, 1 — ошибки)
+//	go run main.go -json out f.alt     записать AST в out/<имя>.json для
+//	                                    других бинарников alt-pm
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -310,7 +312,7 @@ func (l *Lexer) lexSingle() (Token, error) {
 	return Token{}, errAt(p, "незакрытая строка '...'")
 }
 
-// lexMultiPlain: '''...''' — многострочная строка без переменных
+// lexMultiPlain: ”'...”' — многострочная строка без переменных
 // (удобно встраивать скрипты: $, ${} и кавычки внутри не трогаются).
 func (l *Lexer) lexMultiPlain() (Token, error) {
 	p := l.pos()
@@ -354,7 +356,7 @@ func validInterp(s string) bool {
 
 // parseExecInterp разбирает «cmd: цель» в интерполяции — команду, которую
 // выполнит alt-pm (только при изменении alt.lock, с warning). Цель —
-// путь (${bash: ./script.sh}) или инлайн-скрипт (${bash: ''' … '''}).
+// путь (${bash: ./script.sh}) или инлайн-скрипт (${bash: ”' … ”'}).
 func parseExecInterp(s string) (cmd, target string, inline bool, ok bool) {
 	i := strings.IndexByte(s, ':')
 	if i <= 0 {
@@ -710,7 +712,7 @@ func (p *Parser) parseEntry() (*Node, error) {
 			if err != nil {
 				return nil, err
 			}
-			node := &Node{Type: "assign", Name: name, Dotted: dotted, Body: val}
+			node := &Node{Type: "assign", Pos: t.Pos.String(), Name: name, Dotted: dotted, Body: val}
 			p.endEntry()
 			return node, nil
 		}
@@ -719,7 +721,7 @@ func (p *Parser) parseEntry() (*Node, error) {
 			if err != nil {
 				return nil, err
 			}
-			node := &Node{Type: "section", Name: name, Dotted: dotted, Body: body}
+			node := &Node{Type: "section", Pos: t.Pos.String(), Name: name, Dotted: dotted, Body: body}
 			p.endEntry()
 			return node, nil
 		}
@@ -735,7 +737,7 @@ func (p *Parser) parseEntry() (*Node, error) {
 			if err != nil {
 				return nil, err
 			}
-			node := &Node{Type: "assign", Name: t.Val, Dotted: t.Val, Body: val}
+			node := &Node{Type: "assign", Pos: t.Pos.String(), Name: t.Val, Dotted: t.Val, Body: val}
 			p.endEntry()
 			return node, nil
 		}
@@ -744,7 +746,7 @@ func (p *Parser) parseEntry() (*Node, error) {
 			if err != nil {
 				return nil, err
 			}
-			node := &Node{Type: "section", Name: t.Val, Dotted: t.Val, Body: body}
+			node := &Node{Type: "section", Pos: t.Pos.String(), Name: t.Val, Dotted: t.Val, Body: body}
 			p.endEntry()
 			return node, nil
 		}
@@ -925,7 +927,6 @@ type Validator struct {
 	failed    bool
 }
 
-
 func (v *Validator) report(path, msg string) {
 	v.failed = true
 	if !v.quiet {
@@ -938,6 +939,15 @@ func (v *Validator) check(path string, top bool) {
 	if err != nil {
 		v.report(path, err.Error())
 		return
+	}
+	if v.visiting == nil {
+		v.visiting = map[string]bool{}
+	}
+	if v.visited == nil {
+		v.visited = map[string]bool{}
+	}
+	if canonical, e := filepath.EvalSymlinks(abs); e == nil {
+		abs = canonical
 	}
 	if v.visiting[abs] {
 		v.report(abs, "обнаружен цикл импортов: "+path)
@@ -977,6 +987,9 @@ func (v *Validator) check(path string, top bool) {
 		return
 	}
 
+	if len(p.errs) > 0 {
+		return
+	}
 	if v.ast && top {
 		out, _ := json.MarshalIndent(mod, "", "  ")
 		fmt.Println(string(out))
@@ -1061,11 +1074,77 @@ func main() {
 	ast := flag.Bool("ast", false, "напечатать AST (JSON)")
 	noImports := flag.Bool("no-imports", false, "не проверять импорты")
 	jsonDir := flag.String("json", "", "папка: записать AST каждого валидного файла в <имя>.json")
+	eval := flag.Bool("eval", false, "evaluate module graph")
+	plan := flag.Bool("plan", false, "evaluate and resolve build plan")
+	backend := flag.String("backend-request", "", "emit install request for manager")
+	root := flag.String("root", "", "disposable staging root")
+	tools := flag.String("tools", "", "native backend tools directory")
+	cache := flag.String("cache", "", "cache override")
+	manifest := flag.String("backend-manifest", "", "trusted backend manifest; execute request when supplied")
+	staging := flag.String("staging-runner", "", "trusted Linux staging runner (requires root)")
 	flag.Parse()
 	files := flag.Args()
 	if len(files) == 0 {
 		fmt.Fprintln(os.Stderr, "использование: altval [-quiet] [-ast] [-no-imports] [-json папка] файл.alt …")
 		os.Exit(2)
+	}
+	if *eval || *plan || *backend != "" {
+		if len(files) != 1 {
+			fmt.Fprintln(os.Stderr, "one entrypoint required")
+			os.Exit(2)
+		}
+		ir, e := EvaluateModules(files[0], StandardLib())
+		if e != nil {
+			fmt.Fprintln(os.Stderr, e)
+			os.Exit(1)
+		}
+		var result any = ir
+		if *plan || *backend != "" {
+			p, errs := ResolveUnified(ir)
+			if len(errs) > 0 {
+				fmt.Fprintln(os.Stderr, errs)
+				os.Exit(1)
+			}
+			result = p
+			if *backend != "" {
+				r, err := BackendRequestFromPlan(p, *backend, *root, *cache, *tools, "", "")
+				if err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					os.Exit(1)
+				}
+				result = r
+				if *manifest != "" {
+					if os.Geteuid() == 0 {
+						fmt.Fprintln(os.Stderr, "root backend execution moved to alt-executor")
+						os.Exit(1)
+					}
+					b, err := LoadBackend(*manifest)
+					if err == nil && b.Name != p.Strata[p.Managers[*backend]].Manager {
+						err = fmt.Errorf("backend name mismatch")
+					}
+					if err != nil {
+						fmt.Fprintln(os.Stderr, err)
+						os.Exit(1)
+					}
+					b.StagingRunner = *staging
+					response, err := b.Run(context.Background(), r)
+					if err != nil {
+						fmt.Fprintln(os.Stderr, err)
+						os.Exit(1)
+					}
+					result = response
+				}
+			}
+		}
+		if !*quiet {
+			b, e := json.MarshalIndent(result, "", "  ")
+			if e != nil {
+				fmt.Fprintln(os.Stderr, e)
+				os.Exit(1)
+			}
+			fmt.Println(string(b))
+		}
+		return
 	}
 	v := &Validator{quiet: *quiet, ast: *ast, noImports: *noImports, jsonDir: *jsonDir, visited: map[string]bool{}}
 	for _, f := range files {

@@ -32,11 +32,11 @@ type InitSpec struct {
 }
 
 type GeneratedArtifact struct {
-	Kind      string // "file" | "symlink"
-	Path      string // итоговый путь
-	Target    string // для symlink: куда указывает ссылка
-	Content   string // для file: содержимое
-	Perm      os.FileMode
+	Kind    string // "file" | "symlink"
+	Path    string // итоговый путь
+	Target  string // для symlink: куда указывает ссылка
+	Content string // для file: содержимое
+	Perm    os.FileMode
 }
 
 // ParseInitSpec читает спецификацию PID 1 из плоского IR (полученного из *.spec.alt).
