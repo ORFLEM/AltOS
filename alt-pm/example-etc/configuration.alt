@@ -1,0 +1,5 @@
+{
+ imports = [./hardware-conf.alt, ./stratas.alt];
+ system.packages = with xbps: [base-system, openssh, bash];
+ general.hostname = lib.mk.force: 'altos';
+}

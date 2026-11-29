@@ -1,0 +1,6 @@
+{
+ target { arch = x86_64; abi { os = linux; libc = gnu; }; };
+ boot.kernel { variant = linux-zen; initrdModules = [nvme, ahci, btrfs]; };
+ boot.pid1 { type = runit; generator = ./runit.gen; };
+ general.hostname = lib.mk.default: 'localhost';
+}

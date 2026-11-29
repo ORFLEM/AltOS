@@ -1,0 +1,9 @@
+{
+ backend {
+  name = xbps;
+  version = '0.1';
+  protocol = '1';
+  executable = './xbps-adapter';
+  operations = [install, inspect, sync];
+ };
+}

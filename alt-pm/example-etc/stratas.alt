@@ -1,0 +1,4 @@
+{
+ stratas.void { manager = xbps; mirrors = ['https://repo-fi.voidlinux.org/current']; abi { os = linux; libc = gnu; }; };
+ managers.xbps = void;
+}

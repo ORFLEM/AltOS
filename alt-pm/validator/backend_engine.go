@@ -1,0 +1,162 @@
+// Generic external backend loader; no package-manager-specific commands.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+type BackendSpec struct {
+	Name, Version, Protocol, Executable string
+	Operations                          map[string]bool
+	StagingRunner                       string
+}
+type BackendRequest struct {
+	Protocol   string   `json:"protocol"`
+	Operation  string   `json:"operation"`
+	Root       string   `json:"root"`
+	Cache      string   `json:"cache"`
+	Tools      string   `json:"tools"`
+	Arch       string   `json:"arch"`
+	Repository string   `json:"repository"`
+	Packages   []string `json:"packages"`
+}
+type BackendResponse struct {
+	Protocol string `json:"protocol"`
+	OK       bool   `json:"ok"`
+	Output   string `json:"output"`
+	Error    string `json:"error"`
+}
+
+func LoadBackend(path string) (BackendSpec, error) {
+	var b BackendSpec
+	b.Operations = map[string]bool{}
+	data, e := os.ReadFile(path)
+	if e != nil {
+		return b, e
+	}
+	l := Lexer{src: string(data), line: 1, col: 1}
+	t, errs := l.Tokenize()
+	if len(errs) > 0 {
+		return b, errs[0]
+	}
+	p := Parser{toks: t, vars: map[string]bool{}}
+	m, e := p.ParseModule()
+	if e != nil {
+		return b, e
+	}
+	if len(p.errs) > 0 {
+		return b, p.errs[0]
+	}
+	seen := map[string]bool{}
+	for _, v := range EmitIR(m) {
+		if seen[v.Path] {
+			return b, fmt.Errorf("duplicate %s", v.Path)
+		}
+		seen[v.Path] = true
+		s, _ := v.Value.(string)
+		switch v.Path {
+		case "backend.name":
+			b.Name = s
+		case "backend.version":
+			b.Version = s
+		case "backend.protocol":
+			b.Protocol = s
+		case "backend.executable":
+			b.Executable = s
+		case "backend.operations":
+			a, ok := v.Value.([]any)
+			if !ok {
+				return b, fmt.Errorf("operations must be list")
+			}
+			for _, x := range a {
+				op, ok := x.(string)
+				if !ok || op == "" {
+					return b, fmt.Errorf("invalid operation")
+				}
+				b.Operations[op] = true
+			}
+		default:
+			return b, fmt.Errorf("unknown field %s", v.Path)
+		}
+	}
+	if b.Name == "" || b.Version == "" || b.Protocol != "1" || len(b.Operations) == 0 || !strings.HasPrefix(b.Executable, "./") || filepath.Base(b.Executable) != strings.TrimPrefix(b.Executable, "./") {
+		return b, fmt.Errorf("invalid backend manifest")
+	}
+	b.Executable, e = filepath.Abs(filepath.Join(filepath.Dir(path), b.Executable))
+	return b, e
+}
+
+// Caller must provide a trusted backend and a disposable staging root.
+func (b BackendSpec) Run(ctx context.Context, r BackendRequest) (BackendResponse, error) {
+	var out BackendResponse
+	if !b.Operations[r.Operation] {
+		return out, fmt.Errorf("unsupported operation %q", r.Operation)
+	}
+	r.Protocol = b.Protocol
+	data, e := json.Marshal(r)
+	if e != nil {
+		return out, e
+	}
+	cmd := exec.CommandContext(ctx, b.Executable)
+	if b.StagingRunner != "" {
+		runner, err := filepath.Abs(b.StagingRunner)
+		if err != nil {
+			return out, err
+		}
+		cmd = exec.CommandContext(ctx, runner, r.Root, r.Cache, r.Tools, b.Executable)
+	}
+	cmd.Stdin = bytes.NewReader(append(data, '\n'))
+	cmd.Stderr = os.Stderr
+	raw, e := cmd.Output()
+	if e != nil {
+		return out, e
+	}
+	if e = json.Unmarshal(raw, &out); e != nil {
+		return out, e
+	}
+	if out.Protocol != b.Protocol || !out.OK {
+		return out, fmt.Errorf("backend failed: %s", out.Error)
+	}
+	return out, nil
+}
+
+// Resolve the existing BuildPlan mapping without embedding backend names.
+func BackendRequestFromPlan(plan *BuildPlan, manager, root, cache, tools, arch, repo string) (BackendRequest, error) {
+	var r BackendRequest
+	name, ok := plan.Managers[manager]
+	if !ok {
+		return r, fmt.Errorf("unknown manager %s", manager)
+	}
+	s, ok := plan.Strata[name]
+	if !ok {
+		return r, fmt.Errorf("unknown stratum %s", name)
+	}
+	if arch == "" {
+		arch = plan.TargetArch
+	}
+	if cache == "" {
+		cache = s.LocalCache
+	}
+	if repo == "" && len(s.Mirrors) > 0 {
+		repo = s.Mirrors[0]
+	}
+	for _, d := range []string{root, cache, tools} {
+		if !filepath.IsAbs(d) || filepath.Clean(d) == "/" {
+			return r, fmt.Errorf("absolute non-root staging/cache/tools paths required")
+		}
+	}
+	if arch == "" || repo == "" {
+		return r, fmt.Errorf("architecture and repository required")
+	}
+	if s.OS != plan.TargetOS || s.Libc != plan.TargetLibc {
+		return r, fmt.Errorf("ABI mismatch")
+	}
+	return BackendRequest{Protocol: "1", Operation: "install", Root: root, Cache: cache, Tools: tools, Arch: arch, Repository: repo, Packages: append([]string(nil), plan.PackagesByMgr[manager]...)}, nil
+}
