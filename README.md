@@ -9,7 +9,7 @@
 <div align="center">
 	<h4><strong>Alternative OS Vision</strong></h4>
 	<h4><strong>Current state :</strong> <code>v0.5.1 (prototype)</code></h4>
-	<h4><strong>Strata in development :</strong> Void Linux (XBPS)</h4>
+	<h4><strong>Strata :</strong> Void Linux (XBPS) · ALT p11 (bootstrap, no backend yet)</h4>
 </div>
 
 <div align="center">

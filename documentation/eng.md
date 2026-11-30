@@ -132,6 +132,8 @@ sudo /opt/altos-executor/tools/xbps-pkgdb.static -r /mnt/altos-stage5/root -a
 
 Do not replace policy during execution or run altval as root. See [F0.3 notes](../alt-pm/F0.3.md), accounting for the v0.5.1 UTF-8 fix.
 
+The ALT stratum is not wired into the pipeline yet: there is no `apt-rpm` adapter. A manual ALT p11 rootfs build — with verified commands, measured results and limitations — is described in [alt-stratum-build_eng.md](./alt-stratum-build_eng.md).
+
 ### Cleaning
 
 From the repository root, `make clean` removes built binaries, not the installed runtime, cache or strata.

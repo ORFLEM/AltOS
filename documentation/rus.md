@@ -149,6 +149,8 @@ sudo /opt/altos-executor/tools/xbps-pkgdb.static -r /mnt/altos-stage5/root -a
 
 Не заменять политику во время исполнения. Подробности — [F0.3.md](../alt-pm/F0.3.md) с поправкой на UTF-8 окружение v0.5.1. Не использовать старую схему запуска altval от root.
 
+ALT-страта в конвейер пока не входит: нет `apt-rpm`-адаптера. Ручная сборка ALT p11 rootfs — с проверенными командами, фактическими результатами и ограничениями — описана в [alt-stratum-build_rus.md](./alt-stratum-build_rus.md).
+
 ### 4 Очистка
 
 ```bash
