@@ -1,6 +1,6 @@
 <div align="center">
 	<img src="./documentation/images/horizon.svg" width="350px">
-	<h1>> AltOS _</h1>
+	<h1>AltOS</h1>
 	<p>Beyond the traditional operating system.</p>
 </div>
 

@@ -3,7 +3,7 @@
 	<img src="https://img.shields.io/github/repo-size/ORFLEM/AltOS?color=bbbbbb&label=Project%20size&logo=protondrive&style=for-the-badge&logoColor=D9E0EE&labelColor=1E202B" alt="repo-size">
 	<img src="https://img.shields.io/github/stars/ORFLEM/AltOS?color=bbbbbb&label=Project%20stars&logo=andela&style=for-the-badge&logoColor=D9E0EE&labelColor=1E202B" alt="stars">
 	<img src="./images/horizon.svg" width="350px">
-	<h1>> AltOS _</h1>
+	<h1>AltOS</h1>
 	<p>Beyond the traditional operating system.</p>
 </div>
 
@@ -51,36 +51,100 @@
 - Staging and executor are not a security sandbox; package scripts run as root. Use a separate VM for privileged tests, not your main system.
 - Multiple active strata, atomic generations, rollback and PID1 switching are planned.
 
-## [*AltOS* structure (rus)](../altos.md)
+## [*AltOS* structure](./structure_eng.md)
 
 ## -- How *AltOS* works --:
-- `.alt` - declarative language, module system and configuration.
-- `altval` - parser, IR, Module Engine and BuildPlan.
-- Backend Protocol - JSON interface between Core and package backends.
-- Executor / Staging - execution of an approved request and rootfs preparation.
-- XBPS adapter - first working package backend.
 
-Planned system structure:
-- `/alt/store` - immutable store.
-- `/alt/stratas` - stratum root filesystems.
-- `/alt/profiles` - generations and active state.
-- `/etc/altos` - configuration.
+### What is a stratum?
+
+A stratum is a separate software ecosystem within AltOS, with its own userspace, rootfs, package database, libraries and ABI. It does not have to be independently bootable. In the intended Linux architecture, strata share one active kernel; the base layer handles boot and system integration.
+
+For example, the Void stratum is built using XBPS, while the future ALT stratum uses the ALT package ecosystem. This does not mean RPM and XBPS should install into the same rootfs. Each stratum has its own dependencies and package database. ABI (application binary interface) determines compatibility between programs, libraries and the ELF loader.
+
+A stratum is neither a VM with its own kernel, a security sandbox, nor a package repository. A repository supplies packages; a stratum is the assembled environment. A generation describes the state of the entire system, potentially including several strata.
+
+### Backends
+
+A package backend adapts a package manager to Core; it is not the stratum itself. A system backend is a proposed integration layer for an OS family (Linux, eventually BSD/Darwin). Incompatible system backends are not mixed in one active environment.
+
+### AltLang and declarative configuration
+
+The user describes the desired state, Core calculates a plan and the executor applies it. Actual example from `alt-pm/example-etc/configuration.alt`:
+
+```alt
+{
+ imports = [./hardware-conf.alt, ./stratas.alt];
+ system.packages = with xbps: [base-system, openssh, bash];
+ general.hostname = lib.mk.force: 'altos';
+}
+```
+
+`-eval` merges modules; `-plan` produces a plan. Neither installs nor activates the system. Full typing and variable evaluation remain incomplete.
+
+### Multiple strata and generations
+
+The intended system integrates selected package ecosystems into a common environment. An immutable store, generations, rollback, replaceable kernels and PID1, and two selectable boot states are planned. Switching a generation link does not automatically replace running processes or the kernel. Rolling-release inputs need pinning. Only a single Void rootfs build has been verified so far.
+
+## -- Current state of *AltOS* --:
+
+- v0.3: 136 packages installed on NixOS; dracut generated initramfs; ownership, SUID and OpenSSH triggers checked. Linux 6.18.65 was installed instead of the requested linux-zen.
+- v0.4–v0.4.1: generic staging, trust bundle and retry after sync failure tested on NixOS; mocks reject unknown or modified keys.
+- v0.5: separate executor tested in a Void VM (QEMU/KVM, runit, Btrfs, SSH). After a DNS failure, 136 packages were installed; ownership, sudo 4755, OpenSSH triggers, chroot and absence of visible leftover mounts checked. pkgdb detected a corrupted Unicode certificate filename.
+- v0.5.1: C.UTF-8 executor environment fixed the filename; clean build with existing cache: 0 downloaded, 136 installed and configured, `{"protocol":"1","ok":true}`. `xbps-pkgdb -a` printed no errors; its exit status was not separately recorded. Full metadata recheck after the fix is not recorded.
+
+Open issues: intermittent DNS failure, false-success XBPS sync, partial-install recovery, rootfs manifest, independent signing-key provenance, executor audit, input pinning and actual kernel selection. No standalone boot has been verified.
 
 ## -- Building *AltOS* --:
-The prototype requires Go, GNU Make, Bash and Python 3 (mock tests).
-From the repository root:
+
+Go, GNU Make, Bash and Python 3 (mock tests) are required. From the repository root:
+
 ```bash
 make -j$(nproc)
 make test
-```
-Configuration evaluation:
-```bash
 ./alt-pm/validator/altval -eval alt-pm/example-etc/configuration.alt
 ./alt-pm/validator/altval -plan alt-pm/example-etc/configuration.alt
 ```
-This builds the tools, not the OS. Details: [altos.md (rus)](../altos.md).
+
+This builds altval, alt-executor and xbps-adapter and runs unit/mock tests, not an OS installation.
+
+### Building a real stratum
+
+Use a disposable VM. An administrator must provision verified executor, staging-run, xbps-adapter and static XBPS install/query/pkgdb tools under `/opt/altos-executor`, with tools in `tools/` and independently verified trust bundle in `tools/xbps-trust/`. Trusted paths must be root-owned and not writable by ordinary users. Use dedicated fresh root and cache directories, never an existing system.
+
+From `alt-pm`:
+
+```bash
+sudo install -d -m 0755 /mnt/altos-stage5/{root,cache} /etc/altos-executor
+./validator/altval -backend-request=xbps \
+  -root /mnt/altos-stage5/root \
+  -cache /mnt/altos-stage5/cache \
+  -tools /opt/altos-executor/tools \
+  example-etc/configuration.alt > request.json
+```
+
+The administrator reviews and creates policy.json with `request` (the approved JSON request), `runner` (`/opt/altos-executor/staging-run`) and `backend` (`/opt/altos-executor/xbps-adapter`). After review:
+
+```bash
+sudo install -m 0644 policy.json /etc/altos-executor/policy.json
+sudo /opt/altos-executor/alt-executor < request.json
+sudo /opt/altos-executor/tools/xbps-pkgdb.static -r /mnt/altos-stage5/root -a
+```
+
+Do not replace policy during execution or run altval as root. See [F0.3 notes](../alt-pm/F0.3.md), accounting for the v0.5.1 UTF-8 fix.
+
+### Cleaning
+
+From the repository root, `make clean` removes built binaries, not the installed runtime, cache or strata.
 
 ## -- License --:
-The project is distributed under the **BSD 3-Clause License**.
+These project is distributed under the **BSD 3-Clause License**.
 
-See [LICENSE](../LICENSE) for the full licence text.
+In simple terms this means:
+- You can do anything with the code, but the author retains copyright on the project.
+- You are required to indicate the original project and author in a fork, even if it is closed-source.
+- You may not use the author's persona (nickname, other mentions) to promote your version of the project without permission.
+
+This guarantees that the author's name and project will always be credited, and the author's name will not become a tool for promoting other forks.
+
+Full license text see in the [LICENSE](./LICENSE) file.
+
