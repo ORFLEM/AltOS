@@ -30,7 +30,7 @@ to the AltOS pipeline.
 | Package manager | `apt-rpm` (rpm 4.13) |
 | Packages in rootfs | 686 |
 | rootfs size | 556 MiB |
-| Archive | `alt-stratum.tar.zst`, 572,098,560 bytes (93 MiB) |
+| Archive | `alt-stratum.tar.zst`, 96,945,542 bytes (92.5 MiB) |
 | sha256 | `9a621522d45dcb97aa2debe721e15b561671ea4984030a41ca65128e73f06280` |
 | Kernel | intentionally not installed |
 
@@ -762,7 +762,7 @@ zstd -t "$OUT/alt-stratum.tar.zst"
 Verified result:
 
 ```
-572098560 bytes (93 MiB)
+96945542 bytes (92.5 MiB)
 9a621522d45dcb97aa2debe721e15b561671ea4984030a41ca65128e73f06280
 ```
 
@@ -1180,3 +1180,8 @@ as in section 1.
 5. Verify the adapter's `inspect` and `sync` on a real ALT host and describe
    re-running on a partially populated root (only a clean directory is accepted
    today).
+
+Reproducibility note: the archive `sha256` does not match between two builds —
+`tar` keeps mtimes and traversal order. The stable artifact for comparison is
+the manifest (686 names and versions), not the archive hash. Matching `sha256`
+is only expected when repacking the same rootfs.
