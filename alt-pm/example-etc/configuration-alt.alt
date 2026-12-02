@@ -1,0 +1,5 @@
+{
+ imports = [./hardware-conf.alt, ./stratas.alt];
+ system.packages = with apt-rpm: [basesystem, interactivesystem, systemd, openssh-server, NetworkManager, tzdata, iproute2, iputils, sudo, glibc-locales];
+ general.hostname = lib.mk.force: 'altos';
+}

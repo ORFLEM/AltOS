@@ -22,7 +22,7 @@ altos/
 
 ## -- Tools used --:
 
-- Go (standard library only) — altval, Module Engine, resolver, Backend Engine, privileged executor and XBPS adapter.
+- Go (standard library only) — altval, Module Engine, resolver, Backend Engine, privileged executor and the XBPS and APT-RPM adapters.
 - Bash — staging-run and earlier Void bootstrap/packaging script.
 - GNU Make — build and tests; Python 3 — mock tests.
 - util-linux, coreutils, findutils, awk — staging utilities.
@@ -62,11 +62,11 @@ Backend Protocol v1 uses JSON; diagnostic logs go to stderr. The request is a pr
 
 Staging creates a separate mount namespace, minimal /dev, /proc and /sys, temporary directories, normalises PATH and detects CA bundles. Since v0.4 XBPS-specific bootstrap metadata checks live in the adapter. Trust bundle contains key plist and SHA256SUMS; v0.4.1 permits retry with a known key and index and rejects unknown or modified keys. v0.5.1 sets LANG and LC_ALL to C.UTF-8 to fix Unicode filename corruption.
 
-This is not a security sandbox or audited security boundary. Trusted package scripts run as root; full process/network isolation is absent. Do not delegate via passwordless sudo. Independent key provenance remains unresolved. XBPS scripts run during rootfs assembly before publication; general scriptlet and activation policy for other backends is undecided.
+This is not a security sandbox or audited security boundary. Trusted package scripts run as root; full process/network isolation is absent. Do not delegate via passwordless sudo. Independent key provenance remains unresolved. XBPS and RPM scripts run during rootfs assembly before publication; general scriptlet and activation policy for other backends is undecided.
 
 ## -- Stratum structure --:
 
-A stratum contains rootfs, userspace, libraries, package database, ABI and package acquisition rules. First integration: Void x86_64/glibc, XBPS, runit. ALT p11/Sisyphus, other RPM/APT backends and Flatpak are development directions. ALT dependency resolution (APT-RPM, dnf5/libsolv or another approach) requires compatibility research. Do not mix incompatible channels or ABIs.
+A stratum contains rootfs, userspace, libraries, package database, ABI and package acquisition rules. Implemented integrations: Void x86_64/glibc with XBPS and runit, and ALT p11 x86_64/glibc with APT-RPM and systemd. Other RPM/APT backends (including dnf5/libsolv) and Flatpak remain development directions. Do not mix incompatible channels or ABIs.
 
 Actual `alt-pm/example-etc/stratas.alt`:
 

@@ -59,7 +59,7 @@
 
 A stratum is a separate software ecosystem within AltOS, with its own userspace, rootfs, package database, libraries and ABI. It does not have to be independently bootable. In the intended Linux architecture, strata share one active kernel; the base layer handles boot and system integration.
 
-For example, the Void stratum is built using XBPS, while the future ALT stratum uses the ALT package ecosystem. This does not mean RPM and XBPS should install into the same rootfs. Each stratum has its own dependencies and package database. ABI (application binary interface) determines compatibility between programs, libraries and the ELF loader.
+For example, the Void stratum is built using XBPS, while the ALT stratum uses APT-RPM and the ALT package ecosystem. This does not mean RPM and XBPS should install into the same rootfs. Each stratum has its own dependencies and package database. ABI (application binary interface) determines compatibility between programs, libraries and the ELF loader.
 
 A stratum is neither a VM with its own kernel, a security sandbox, nor a package repository. A repository supplies packages; a stratum is the assembled environment. A generation describes the state of the entire system, potentially including several strata.
 
@@ -83,7 +83,7 @@ The user describes the desired state, Core calculates a plan and the executor ap
 
 ### Multiple strata and generations
 
-The intended system integrates selected package ecosystems into a common environment. An immutable store, generations, rollback, replaceable kernels and PID1, and two selectable boot states are planned. Switching a generation link does not automatically replace running processes or the kernel. Rolling-release inputs need pinning. Only a single Void rootfs build has been verified so far.
+The intended system integrates selected package ecosystems into a common environment. An immutable store, generations, rollback, replaceable kernels and PID1, and two selectable boot states are planned. Switching a generation link does not automatically replace running processes or the kernel. Rolling-release inputs need pinning. Void rootfs (XBPS/runit) and ALT p11 rootfs (APT-RPM/systemd) builds have been verified.
 
 ## -- Current state of *AltOS* --:
 
@@ -91,8 +91,9 @@ The intended system integrates selected package ecosystems into a common environ
 - v0.4–v0.4.1: generic staging, trust bundle and retry after sync failure tested on NixOS; mocks reject unknown or modified keys.
 - v0.5: separate executor tested in a Void VM (QEMU/KVM, runit, Btrfs, SSH). After a DNS failure, 136 packages were installed; ownership, sudo 4755, OpenSSH triggers, chroot and absence of visible leftover mounts checked. pkgdb detected a corrupted Unicode certificate filename.
 - v0.5.1: C.UTF-8 executor environment fixed the filename; clean build with existing cache: 0 downloaded, 136 installed and configured, `{"protocol":"1","ok":true}`. `xbps-pkgdb -a` printed no errors; its exit status was not separately recorded. Full metadata recheck after the fix is not recorded.
+- ALT p11 (2026-12-02): `executor → staging-run → apt-rpm-adapter` installed 686 packages into a clean root with no errors; the manifest matched the manual build by names (only `libpcsclite` differs, updated on the mirror). `chroot` and `/etc/os-release` verified.
 
-Open issues: intermittent DNS failure, false-success XBPS sync, partial-install recovery, rootfs manifest, independent signing-key provenance, executor audit, input pinning and actual kernel selection. No standalone boot has been verified.
+Open issues: intermittent DNS failure, false-success XBPS sync, partial-install recovery, rootfs manifest, independent signing-key provenance, executor audit, input pinning and actual kernel selection. For ALT the pipeline still lacks system configuration, service enabling, manifest, archive and `systemd.gen`. No standalone boot has been verified.
 
 ## -- Building *AltOS* --:
 
@@ -105,11 +106,11 @@ make test
 ./alt-pm/validator/altval -plan alt-pm/example-etc/configuration.alt
 ```
 
-This builds altval, alt-executor and xbps-adapter and runs unit/mock tests, not an OS installation.
+This builds altval, alt-executor, xbps-adapter and apt-rpm-adapter and runs unit/mock tests, not an OS installation.
 
 ### Building a real stratum
 
-Use a disposable VM. An administrator must provision verified executor, staging-run, xbps-adapter and static XBPS install/query/pkgdb tools under `/opt/altos-executor`, with tools in `tools/` and independently verified trust bundle in `tools/xbps-trust/`. Trusted paths must be root-owned and not writable by ordinary users. Use dedicated fresh root and cache directories, never an existing system.
+Use a disposable VM. An administrator must provision verified executor, staging-run, xbps-adapter and static XBPS install/query/pkgdb tools under `/opt/altos-executor`, with tools in `tools/` and independently verified trust bundle in `tools/xbps-trust/`. For ALT, `apt-rpm-adapter`, the flat `tools/apt-rpm` toolroot, `tools/aptbox-template` and `tools/apt-rpm-trust` live there as well; `scripts/build-alt-toolroot.sh` builds them inside ALT. Trusted paths must be root-owned and not writable by ordinary users. Use dedicated fresh root and cache directories, never an existing system.
 
 From `alt-pm`:
 
@@ -132,7 +133,7 @@ sudo /opt/altos-executor/tools/xbps-pkgdb.static -r /mnt/altos-stage5/root -a
 
 Do not replace policy during execution or run altval as root. See [F0.3 notes](../alt-pm/F0.3.md), accounting for the v0.5.1 UTF-8 fix.
 
-The ALT stratum is not wired into the pipeline yet: there is no `apt-rpm` adapter. A manual ALT p11 rootfs build — with verified commands, measured results and limitations — is described in [alt-stratum-build_eng.md](./alt-stratum-build_eng.md).
+The ALT stratum is wired into the pipeline through the `apt-rpm` adapter; a 686-package installation has been verified in a VM. A manual ALT p11 rootfs build — with verified commands, measured results and limitations — is described in [alt-stratum-build_eng.md](./alt-stratum-build_eng.md).
 
 ### Cleaning
 

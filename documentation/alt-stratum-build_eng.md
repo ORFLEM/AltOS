@@ -5,12 +5,16 @@
 A practical guide: from a clean ALT Linux VM to a rootfs that can be connected
 to the AltOS pipeline.
 
-> **Status.** This document covers two stages: a manual ALT rootfs bootstrap
-> (verified, results below) and pipeline integration (work in progress: no
-> `apt-rpm` adapter, no ALT manifest, no publishing to `/alt/store`).
+> **Status.** The manual ALT rootfs bootstrap and the pipeline integration are
+> verified. The `apt-rpm` adapter, toolroot, trust bundle and ALT declarations
+> are implemented: `executor` → `staging-run` → `apt-rpm-adapter` installs
+> 686 packages into a clean root with no errors, and the manifest matches the
+> reference by package set. The pipeline does not yet configure the system
+> (locale, hostname, time, `machine-id`), enable services, publish the
+> manifest/archive or provide `systemd.gen`.
 >
 > **Verified** on the ALT Workstation 11.1 Live ISO x86_64 (2025-08-20) with
-> the `p11/branch` repository as of 2026-11-30. Package names and versions
+> the `p11/branch` repository as of 2026-12-02. Package names and versions
 > follow the branch snapshot — check them with `apt-cache` on your machine.
 
 ---
@@ -43,6 +47,28 @@ What the result means:
 - `/bin`, `/sbin`, `/lib`, `/lib64` are symlinks to `usr/*`, as in ALT.
 - `machine-id` is empty and there are no SSH host keys: they are created on
   first boot.
+
+### 1.1 Pipeline run
+
+The same package set is installed not only by the script but also through the
+regular AltOS path:
+
+```
+executor → staging-run → apt-rpm-adapter → apt-rpm
+```
+
+| Parameter | Value |
+|---|---|
+| Declaration | `alt-pm/example-etc/configuration-alt.alt` |
+| Operation | `install` |
+| Packages installed | 686 |
+| Unpack and scriptlet errors | 0 |
+| Manifest | matches the reference by names; only `libpcsclite` differs (updated on the mirror) |
+| `chroot` check | `/bin/sh` runs, `/etc/os-release` is created |
+
+The adapter does not reproduce stages 8–10 (locale, hostname, services,
+archive): that is a separate configuration layer that neither Void nor ALT
+has yet.
 
 ---
 
@@ -795,7 +821,8 @@ includes by default.
 
 ## 12. Stage 8. AltOS integration
 
-This is development work. Below is the minimal change set.
+The integration is implemented and verified in a VM. Below is what the
+repository contains.
 
 ### 12.1 Backend manifest
 
@@ -813,50 +840,59 @@ This is development work. Below is the minimal change set.
 }
 ```
 
-### 12.2 Adapter
+### 12.2 Adapter and tools
 
-`alt-pm/backends/apt-rpm/adapter.go`, modelled on
-`alt-pm/backends/xbps/adapter.go`:
+`alt-pm/backends/apt-rpm/adapter.go` implements Backend Protocol v1
+(`install`, `inspect`, `sync`):
 
 - one JSON request per stdin line, one JSON response per stdout line;
-- fields: `protocol`, `operation`, `root`, `cache`, `tools`, `arch`,
-  `repository`, `packages`;
 - logs go to stderr only;
-- never read the host `/etc/apt` — only `tools` from the request;
-- the repository comes only from the request, after validating the scheme and
-  rejecting substitutions;
-- `apt-get` runs with an `apt.conf` generated **inside `tools`** and with
-  `RPM::RootDir = root`;
-- keys come from a trusted bundle in `tools` (like `xbps-trust`); the adapter
-  performs the armored export itself;
-- the adapter creates the directory tree and `/tmp/.private` (see 6.8),
-  because `staging-run` requires an empty root.
+- never read the host `/etc/apt`: everything comes from `tools`;
+- absolute paths, the `x86_64` architecture, package names and the repository
+  scheme are validated;
+- `repository` is the **branch root**
+  (`http://ftp.altlinux.org/pub/distributions/ALTLinux/p11/branch`); the
+  adapter appends `<arch>` and `noarch` with the `classic` component;
+- `aptbox` and `apt.conf` are created inside the request `cache`:
+  `<cache>/aptbox`, `<cache>/apt.conf`, `<cache>/state`, `<cache>/archives`;
+- keys come from the `tools/apt-rpm-trust/` bundle (`keys.asc` +
+  `SHA256SUMS`); the adapter verifies the hash and imports them into the
+  target rpmdb;
+- installation is phased: `basesystem` → `interactivesystem` → the rest;
+- after installation `/etc/os-release` must exist.
 
-Skeleton:
+Nothing is read from the host package manager. `tools/apt-rpm/bin/{apt-get,rpm}`,
+`tools/apt-rpm/lib64/apt/methods/*`, `tools/apt-rpm/lib/rpm/*` are a flat
+directory (no symlinks or hardlinks) built **inside ALT** by
+`alt-pm/scripts/build-alt-toolroot.sh`:
 
-```go
-type Request struct {
-	Protocol   string   `json:"protocol"`
-	Operation  string   `json:"operation"`
-	Root       string   `json:"root"`
-	Cache      string   `json:"cache"`
-	Tools      string   `json:"tools"`
-	Arch       string   `json:"arch"`
-	Repository string   `json:"repository"`
-	Packages   []string `json:"packages"`
-}
-
-type Response struct {
-	Protocol string `json:"protocol"`
-	OK       bool   `json:"ok"`
-	Output   string `json:"output,omitempty"`
-	Error    string `json:"error,omitempty"`
-}
+```bash
+sudo env TOOLS_DIR=/opt/altos-executor/tools \
+  ./alt-pm/scripts/build-alt-toolroot.sh
 ```
 
-Success response: `{"protocol":"1","ok":true}`.
+The script copies the binaries and methods, resolves the shared-library
+closure, copies `/etc/apt` into `aptbox-template`, exports the armored ALT keys
+into `apt-rpm-trust`, checks the executor invariants (`root` owner, no symlinks
+or hardlinks, no group/other write) and smoke-tests `rpm`/`apt-get`.
+The adapter runs the tools with `LD_LIBRARY_PATH` and `RPM_CONFIGDIR` pointing
+at this directory.
 
-### 12.3 Makefile
+### 12.3 Mount points and the `filesystem` package
+
+`staging-run` mounts `dev`, `proc` and `sys` in a private mount namespace.
+The `filesystem` package owns `/proc` and `/sys` and chowns them while
+unpacking; on procfs/sysfs that is `EPERM`. The `basesystem` transaction loses
+`filesystem`, and then `glibc-core` cannot unpack
+`/lib64/ld-linux-x86-64.so.2`. Every following scriptlet fails with
+`exit status 127`, because the root has no libc and no `/bin/sh`.
+
+The adapter therefore unmounts `proc` and `sys` before installation (they
+belong to its private namespace) and leaves plain empty directories. `dev`
+stays mounted: tmpfs supports `chown`, and scriptlets need `/dev/null` and
+similar nodes. RPM scriptlets do not need `/proc` or `/sys`.
+
+### 12.4 Makefile
 
 ```make
 .PHONY: apt-rpm
@@ -866,20 +902,37 @@ apt-rpm:
 
 and add the target to `build`.
 
-### 12.4 Declarations
+### 12.5 Declarations
 
-`alt-pm/example-etc/stratas.alt`:
+`alt-pm/example-etc/stratas.alt` describes both strata and managers:
 
 ```
 {
- stratas.altlinux {
-  manager = apt-rpm;
-  mirrors = ['http://ftp.altlinux.org/pub/distributions/ALTLinux'];
-  abi { os = linux; libc = gnu; };
- };
+ stratas.void { manager = xbps; mirrors = ['https://repo-fi.voidlinux.org/current']; abi { os = linux; libc = gnu; }; };
+ stratas.altlinux { manager = apt-rpm; mirrors = ['http://ftp.altlinux.org/pub/distributions/ALTLinux/p11/branch']; abi { os = linux; libc = gnu; }; };
+ managers.xbps = void;
  managers.apt-rpm = altlinux;
 }
 ```
+
+Note that the ALT mirror is the **branch root**, without `<arch>`/`classic`.
+The adapter appends them, so the same declaration works for `x86_64` and
+`noarch`.
+
+`alt-pm/example-etc/configuration-alt.alt` — the ALT example:
+
+```
+{
+ imports = [./hardware-conf.alt, ./stratas.alt];
+ system.packages = with apt-rpm: [basesystem, interactivesystem, systemd,
+   openssh-server, NetworkManager, tzdata, iproute2, iputils, sudo,
+   glibc-locales];
+ general.hostname = lib.mk.force: 'altos';
+}
+```
+
+`system.packages` is the same set as `BASE_PACKAGES` in the script from
+section 15, so the manifest matches the manual build.
 
 `alt-pm/example-etc/hardware-conf.alt`:
 
@@ -898,7 +951,7 @@ and add the target to `build`.
 `systemd` needs `generators/systemd.gen`: `gen_engine.go` already supports the
 `systemd` type, but `example-etc` has no ready generator.
 
-### 12.5 Executor policy
+### 12.6 Executor policy
 
 `/etc/altos-executor/policy.json`:
 
@@ -907,12 +960,14 @@ and add the target to `build`.
   "request": {
     "protocol": "1",
     "operation": "install",
-    "root": "/mnt/altos-stage6/root",
-    "cache": "/mnt/altos-stage6/cache",
+    "root": "/mnt/altos-stage/root",
+    "cache": "/mnt/altos-stage/cache",
     "tools": "/opt/altos-executor/tools",
     "arch": "x86_64",
-    "repository": "http://ftp.altlinux.org/pub/distributions/ALTLinux",
-    "packages": ["basesystem", "interactivesystem", "systemd", "openssh-server"]
+    "repository": "http://ftp.altlinux.org/pub/distributions/ALTLinux/p11/branch",
+    "packages": ["basesystem", "interactivesystem", "systemd", "openssh-server",
+                 "NetworkManager", "tzdata", "iproute2", "iputils", "sudo",
+                 "glibc-locales"]
   },
   "runner": "/opt/altos-executor/staging-run",
   "backend": "/opt/altos-executor/apt-rpm-adapter"
@@ -923,25 +978,31 @@ The executor matches the request against the policy **field by field**:
 `protocol`, `operation`, `root`, `cache`, `tools`, `arch` and `repository` must
 match exactly, while `packages` must be a subset of the allowlist.
 
-### 12.6 Running
+### 12.7 Running
 
 ```bash
-make
+make apt-rpm
 
-sudo install -d -m 0755 /mnt/altos-stage6/{root,cache} /etc/altos-executor
+sudo install -d -m 0755 /mnt/altos-stage/{root,cache} /etc/altos-executor
 sudo install -d -m 0755 /opt/altos-executor/tools
 
+# once: toolroot, aptbox-template and trust bundle inside ALT
+sudo env TOOLS_DIR=/opt/altos-executor/tools \
+  ./alt-pm/scripts/build-alt-toolroot.sh
+
 ./alt-pm/validator/altval -backend-request=apt-rpm \
-  -root /mnt/altos-stage6/root \
-  -cache /mnt/altos-stage6/cache \
+  -root /mnt/altos-stage/root \
+  -cache /mnt/altos-stage/cache \
   -tools /opt/altos-executor/tools \
-  alt-pm/example-etc/configuration.alt > request.json
+  alt-pm/example-etc/configuration-alt.alt > request.json
 
 sudo install -m 0644 policy.json /etc/altos-executor/policy.json
 sudo /opt/altos-executor/alt-executor < request.json
 ```
 
-### 12.7 `staging-run` constraints
+Success is `{"protocol":"1","ok":true}` and 686 packages in the target root.
+
+### 12.8 `staging-run` constraints
 
 `alt-pm/staging/staging-run`:
 
@@ -954,12 +1015,13 @@ sudo /opt/altos-executor/alt-executor < request.json
 Consequences for RPM:
 
 - the adapter must create the directory tree and device nodes itself;
+- the adapter unmounts `proc` and `sys` before installation (section 12.3);
 - a second run over a partially populated root is impossible — use a fresh
   empty directory;
 - `/bin -> usr/bin` and similar symlinks appear only after the backend starts,
   which is fine: the check happens before installation.
 
-### 12.8 CA certificate path
+### 12.9 CA certificate path
 
 The executor hardcodes its environment:
 
@@ -972,12 +1034,12 @@ ALT may not have that file. Options: symlink it to the real bundle on the
 executor host, or change the path list in `executor/main.go`. This is a known
 limitation, not an ALT stratum bug.
 
-### 12.9 What the pipeline still lacks
+### 12.10 What the pipeline still lacks
 
-Even with the adapter, the build does not finish on its own: there is no
-`reconfigure`, no service enabling, no manifest generation, no archive and no
-publishing to `/alt/stratas`. Today that is done manually (sections 8–10) and
-must move into the backend or a separate step.
+The adapter installs packages but does not finish the stratum build: there is
+no `reconfigure`, no service enabling, no manifest generation, no archive and
+no publishing to `/alt/stratas`. Today that is done manually (sections 8–10)
+and must move into the backend or a separate step.
 
 ---
 
@@ -990,7 +1052,8 @@ must move into the backend or a separate step.
 | `Unknown vendor ID 'p11'` | no `vendors.list.d` (no aptbox) | point `Dir::Etc` at a copy of `/etc/apt` |
 | `could not open ... pkgpriorities` | no aptbox/pkgpriorities | same |
 | `%triggerin(alt-os-release) scriptlet failed` | no `/tmp/.private/root` | create 0711/0700 before installing |
-| `scriptlet failed` on seed | `/bin/sh` missing in the root | two-phase seed with `--noscripts` |
+| `%prein/%post ... exit status 127`, `cpio: open` on `/lib64/...` | `proc`/`sys` mounted: `filesystem` cannot `chown /proc`, `glibc-core` fails to unpack | the adapter unmounts `proc`/`sys` before installing (12.3) |
+| `cpio: chown` on `/proc` | same | same |
 | `file ... conflicts` | the root is not empty | use a fresh empty directory |
 | `NOKEY` / `signature ... BAD` | keys not imported | `rpmkeys --root ... --import`, verify p11 |
 | `Release file expired` | wrong clock or mirror | check `date`, pick a live mirror |
@@ -1104,13 +1167,16 @@ as in section 1.
 
 ## 16. Next steps
 
-1. Implement the `apt-rpm-adapter` as described in section 12: aptbox in
-   `tools`, keys from a trusted bundle, empty root, `/tmp/.private`.
-2. Add `generators/systemd.gen` — without it a `boot.pid1` declaration of type
+1. Move the rootfs configuration (locale, hostname, time, `machine-id`,
+   `/sbin/init`) and service enabling into the pipeline — today only the script
+   from section 15 does it.
+2. Add manifest and archive generation plus publishing to `/alt/stratas` as a
+   separate step or backend operation.
+3. Add `generators/systemd.gen` — without it a `boot.pid1` declaration of type
    `systemd` will not work.
-3. Run `staging-run` against a clean root and compare the manifest with the
-   reference one.
-4. Move the manual steps into the pipeline: service enabling, manifest,
-   archive, publishing to `/alt/stratas`.
-5. Compare the package list with `alt-stratum.json` and record the seed set in
-   the stratum declaration.
+4. Record the seed set (`basesystem`, `interactivesystem`, the base packages)
+   in the stratum declaration so that `configuration-alt.alt` and the script do
+   not diverge.
+5. Verify the adapter's `inspect` and `sync` on a real ALT host and describe
+   re-running on a partially populated root (only a clean directory is accepted
+   today).

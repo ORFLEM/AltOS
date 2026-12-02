@@ -5,12 +5,16 @@
 Практическое руководство: от чистой VM с ALT Linux до rootfs, пригодного
 для подключения к конвейеру AltOS.
 
-> **Статус.** Документ описывает два этапа: ручной bootstrap ALT-rootfs
-> (проверен, результат ниже) и интеграцию в конвейер (разработка: нет
-> `apt-rpm`-адаптера, нет ALT-манифеста, нет публикации в `/alt/store`).
+> **Статус.** Ручной bootstrap ALT-rootfs и интеграция в конвейер проверены.
+> Адаптер `apt-rpm`, toolroot, trust bundle и ALT-декларация реализованы:
+> `executor` → `staging-run` → `apt-rpm-adapter` ставит на чистый root
+> 686 пакетов без ошибок, manifest совпадает с эталонным по составу.
+> В конвейер пока не перенесены настройка системы (локаль, hostname, время,
+> `machine-id`), включение сервисов, публикация manifest/архива и генератор
+> `systemd.gen`.
 >
 > **Проверено** на ALT Workstation 11.1 Live ISO x86_64 (2025-08-20) с
-> репозиторием `p11/branch` по состоянию на 2026-11-30. Имена пакетов и
+> репозиторием `p11/branch` по состоянию на 2026-12-02. Имена пакетов и
 > версии меняются вместе со снимком ветки — сверяй их через `apt-cache`
 > на своей машине.
 
@@ -42,6 +46,26 @@
 - **Ядро и initramfs в страту не входят.** Их даёт базовый слой AltOS.
 - `/bin`, `/sbin`, `/lib`, `/lib64` — симлинки на `usr/*` (как в ALT).
 - `machine-id` пуст, host-ключей SSH нет: они создаются при первом запуске.
+
+### 1.1 Прогон через конвейер
+
+Тот же набор ставится не только скриптом, но и штатным путём AltOS:
+
+```
+executor → staging-run → apt-rpm-adapter → apt-rpm
+```
+
+| Параметр | Значение |
+|---|---|
+| Декларация | `alt-pm/example-etc/configuration-alt.alt` |
+| Операция | `install` |
+| Пакетов установлено | 686 |
+| Ошибок распаковки и скриптлетов | 0 |
+| Манифест | совпадает с эталонным по именам; отличается только версия `libpcsclite` (обновилась на зеркале) |
+| Проверка `chroot` | `/bin/sh` запускается, `/etc/os-release` создан |
+
+Адаптер не воспроизводит шаги 8–10 (локаль, hostname, сервисы, архив):
+это отдельный слой конфигурации, которого пока нет ни у Void, ни у ALT.
 
 ---
 
@@ -791,7 +815,7 @@ qemu-system-x86_64 -enable-kvm -m 4096 -smp 2 \
 
 ## 12. Фаза 8. Интеграция в AltOS
 
-Это разработка. Ниже — минимальный набор изменений.
+Интеграция реализована и проверена в VM. Ниже — что именно лежит в репозитории.
 
 ### 12.1 Манифест backend
 
@@ -809,50 +833,58 @@ qemu-system-x86_64 -enable-kvm -m 4096 -smp 2 \
 }
 ```
 
-### 12.2 Адаптер
+### 12.2 Адаптер и инструменты
 
-`alt-pm/backends/apt-rpm/adapter.go` — по образцу
-`alt-pm/backends/xbps/adapter.go`:
+`alt-pm/backends/apt-rpm/adapter.go` реализует Backend Protocol v1
+(`install`, `inspect`, `sync`):
 
 - один JSON-запрос на строку stdin, один JSON-ответ на строку stdout;
-- поля: `protocol`, `operation`, `root`, `cache`, `tools`, `arch`,
-  `repository`, `packages`;
 - логи только в stderr;
-- никакого чтения хостового `/etc/apt` — только `tools` из запроса;
-- репозиторий — только из запроса, после проверки схемы и отсутствия
-  подстановок;
-- `apt-get` запускается с `apt.conf`, сгенерированным **внутри `tools`**,
-  и с `RPM::RootDir = root`;
-- ключи — из доверенного bundle в `tools` (по аналогии с `xbps-trust`),
-  экспорт в armored-вид делает адаптер;
-- адаптер сам создаёт структуру каталогов и `/tmp/.private` (см. 6.8),
-  потому что `staging-run` требует пустой root.
+- никакого чтения хостового `/etc/apt`: всё берётся из `tools` запроса;
+- проверяются абсолютные пути, архитектура `x86_64`, имена пакетов и схема
+  репозитория;
+- `repository` — **корень ветки**
+  (`http://ftp.altlinux.org/pub/distributions/ALTLinux/p11/branch`); адаптер
+  сам дописывает `<arch>` и `noarch` с компонентом `classic`;
+- `aptbox` и `apt.conf` создаются в `cache` запроса: `<cache>/aptbox`,
+  `<cache>/apt.conf`, `<cache>/state`, `<cache>/archives`;
+- ключи берутся из trust bundle `tools/apt-rpm-trust/` (`keys.asc` +
+  `SHA256SUMS`), адаптер проверяет хеш и импортирует их в rpmdb цели;
+- установка идёт фазами: `basesystem` → `interactivesystem` → остальное;
+- после установки проверяется наличие `/etc/os-release`.
 
-Скелет:
+Инструменты не читаются из хостовой системы. `tools/apt-rpm/bin/{apt-get,rpm}`,
+`tools/apt-rpm/lib64/apt/methods/*`, `tools/apt-rpm/lib/rpm/*` — плоский
+каталог (без симлинков и hardlink’ов), собранный **внутри ALT** скриптом
+`alt-pm/scripts/build-alt-toolroot.sh`:
 
-```go
-type Request struct {
-	Protocol   string   `json:"protocol"`
-	Operation  string   `json:"operation"`
-	Root       string   `json:"root"`
-	Cache      string   `json:"cache"`
-	Tools      string   `json:"tools"`
-	Arch       string   `json:"arch"`
-	Repository string   `json:"repository"`
-	Packages   []string `json:"packages"`
-}
-
-type Response struct {
-	Protocol string `json:"protocol"`
-	OK       bool   `json:"ok"`
-	Output   string `json:"output,omitempty"`
-	Error    string `json:"error,omitempty"`
-}
+```bash
+sudo env TOOLS_DIR=/opt/altos-executor/tools \
+  ./alt-pm/scripts/build-alt-toolroot.sh
 ```
 
-Ответ при успехе: `{"protocol":"1","ok":true}`.
+Скрипт копирует бинарники и методы, собирает замыкание разделяемых библиотек,
+копирует `/etc/apt` в `aptbox-template`, экспортирует armored-ключи ALT в
+`apt-rpm-trust`, проверяет инварианты executor (`root`-владелец, без симлинков
+и hardlink’ов, без group/other-write) и делает smoke-тест `rpm`/`apt-get`.
+Адаптер запускает инструменты с `LD_LIBRARY_PATH` и `RPM_CONFIGDIR`,
+указывающими на этот каталог.
 
-### 12.3 Makefile
+### 12.3 Точки монтирования и пакет `filesystem`
+
+`staging-run` монтирует `dev`, `proc` и `sys` в приватном mount-namespace.
+Пакет `filesystem` владеет каталогами `/proc` и `/sys` и при распаковке делает
+`chown`; на procfs/sysfs это `EPERM`. Транзакция `basesystem` теряет
+`filesystem`, а следом `glibc-core` не может распаковать
+`/lib64/ld-linux-x86-64.so.2`. Все последующие скриптлеты падают с
+`exit status 127`, потому что в root нет libc и `/bin/sh`.
+
+Поэтому адаптер перед установкой снимает монтирования `proc` и `sys`
+(они принадлежат его приватному namespace), оставляя обычные пустые каталоги.
+`dev` остаётся смонтированным: tmpfs поддерживает `chown`, а скриптлетам нужны
+`/dev/null` и подобные узлы. Скриптлетам RPM `/proc` и `/sys` не требуются.
+
+### 12.4 Makefile
 
 ```make
 .PHONY: apt-rpm
@@ -862,20 +894,37 @@ apt-rpm:
 
 и включить цель в `build`.
 
-### 12.4 Декларации
+### 12.5 Декларации
 
-`alt-pm/example-etc/stratas.alt`:
+`alt-pm/example-etc/stratas.alt` описывает обе страты и менеджеры:
 
 ```
 {
- stratas.altlinux {
-  manager = apt-rpm;
-  mirrors = ['http://ftp.altlinux.org/pub/distributions/ALTLinux'];
-  abi { os = linux; libc = gnu; };
- };
+ stratas.void { manager = xbps; mirrors = ['https://repo-fi.voidlinux.org/current']; abi { os = linux; libc = gnu; }; };
+ stratas.altlinux { manager = apt-rpm; mirrors = ['http://ftp.altlinux.org/pub/distributions/ALTLinux/p11/branch']; abi { os = linux; libc = gnu; }; };
+ managers.xbps = void;
  managers.apt-rpm = altlinux;
 }
 ```
+
+Обрати внимание: зеркало ALT — **корень ветки**, без `<arch>`/`classic`.
+Их дописывает адаптер; так одна и та же декларация работает для `x86_64`
+и `noarch`.
+
+`alt-pm/example-etc/configuration-alt.alt` — ALT-пример:
+
+```
+{
+ imports = [./hardware-conf.alt, ./stratas.alt];
+ system.packages = with apt-rpm: [basesystem, interactivesystem, systemd,
+   openssh-server, NetworkManager, tzdata, iproute2, iputils, sudo,
+   glibc-locales];
+ general.hostname = lib.mk.force: 'altos';
+}
+```
+
+`system.packages` — тот же набор, что в `BASE_PACKAGES` скрипта из раздела 15,
+поэтому manifest совпадает с ручной сборкой.
 
 `alt-pm/example-etc/hardware-conf.alt`:
 
@@ -894,7 +943,7 @@ apt-rpm:
 Для `systemd` нужен `generators/systemd.gen`: в `gen_engine.go` тип
 `systemd` уже поддержан, но готового генератора в `example-etc` нет.
 
-### 12.5 Политика executor
+### 12.6 Политика executor
 
 `/etc/altos-executor/policy.json`:
 
@@ -903,12 +952,14 @@ apt-rpm:
   "request": {
     "protocol": "1",
     "operation": "install",
-    "root": "/mnt/altos-stage6/root",
-    "cache": "/mnt/altos-stage6/cache",
+    "root": "/mnt/altos-stage/root",
+    "cache": "/mnt/altos-stage/cache",
     "tools": "/opt/altos-executor/tools",
     "arch": "x86_64",
-    "repository": "http://ftp.altlinux.org/pub/distributions/ALTLinux",
-    "packages": ["basesystem", "interactivesystem", "systemd", "openssh-server"]
+    "repository": "http://ftp.altlinux.org/pub/distributions/ALTLinux/p11/branch",
+    "packages": ["basesystem", "interactivesystem", "systemd", "openssh-server",
+                 "NetworkManager", "tzdata", "iproute2", "iputils", "sudo",
+                 "glibc-locales"]
   },
   "runner": "/opt/altos-executor/staging-run",
   "backend": "/opt/altos-executor/apt-rpm-adapter"
@@ -919,25 +970,31 @@ Executor сверяет запрос с политикой **по полям**: 
 `root`, `cache`, `tools`, `arch`, `repository` должны совпасть точно, а
 `packages` — быть подмножеством allowlist.
 
-### 12.6 Запуск
+### 12.7 Запуск
 
 ```bash
-make
+make apt-rpm
 
-sudo install -d -m 0755 /mnt/altos-stage6/{root,cache} /etc/altos-executor
+sudo install -d -m 0755 /mnt/altos-stage/{root,cache} /etc/altos-executor
 sudo install -d -m 0755 /opt/altos-executor/tools
 
+# один раз: toolroot, aptbox-template и trust bundle внутри ALT
+sudo env TOOLS_DIR=/opt/altos-executor/tools \
+  ./alt-pm/scripts/build-alt-toolroot.sh
+
 ./alt-pm/validator/altval -backend-request=apt-rpm \
-  -root /mnt/altos-stage6/root \
-  -cache /mnt/altos-stage6/cache \
+  -root /mnt/altos-stage/root \
+  -cache /mnt/altos-stage/cache \
   -tools /opt/altos-executor/tools \
-  alt-pm/example-etc/configuration.alt > request.json
+  alt-pm/example-etc/configuration-alt.alt > request.json
 
 sudo install -m 0644 policy.json /etc/altos-executor/policy.json
 sudo /opt/altos-executor/alt-executor < request.json
 ```
 
-### 12.7 Ограничения `staging-run`
+Успех — `{"protocol":"1","ok":true}` и 686 пакетов в целевом root.
+
+### 12.8 Ограничения `staging-run`
 
 `alt-pm/staging/staging-run`:
 
@@ -950,12 +1007,13 @@ sudo /opt/altos-executor/alt-executor < request.json
 Следствия для RPM:
 
 - адаптер должен сам создавать структуру каталогов и dev-узлы;
+- адаптер снимает монтирования `proc` и `sys` перед установкой (раздел 12.3);
 - повторный запуск на частично заполненном root невозможен — только новый
   чистый каталог;
 - `/bin -> usr/bin` и подобные симлинки появляются уже после старта backend,
   и это нормально: проверка идёт до установки.
 
-### 12.8 Путь CA-сертификатов
+### 12.9 Путь CA-сертификатов
 
 Executor жёстко задаёт окружение:
 
@@ -968,11 +1026,11 @@ SSL_CA_CERT_PATH=/etc/ssl/certs
 хосте executor или правка списка путей в `executor/main.go`. Это известное
 ограничение, а не ошибка ALT-страты.
 
-### 12.9 Чего в конвейере пока нет
+### 12.10 Чего в конвейере пока нет
 
-Даже с адаптером сборка не завершается сама: нет `reconfigure`, включения
-сервисов, генерации manifest, архива и публикации в `/alt/stratas`. Сейчас
-это делается вручную (разделы 8–10) и должно быть перенесено в backend
+Адаптер ставит пакеты, но не завершает сборку страты: нет `reconfigure`,
+включения сервисов, генерации manifest, архива и публикации в `/alt/stratas`.
+Сейчас это делается вручную (разделы 8–10) и должно быть перенесено в backend
 или отдельный шаг.
 
 ---
@@ -986,7 +1044,8 @@ SSL_CA_CERT_PATH=/etc/ssl/certs
 | `Unknown vendor ID 'p11'` | нет `vendors.list.d` (нет aptbox) | `Dir::Etc` на копию `/etc/apt` |
 | `could not open ... pkgpriorities` | нет aptbox/pkgpriorities | то же |
 | `%triggerin(alt-os-release) scriptlet failed` | нет `/tmp/.private/root` | создать 0711/0700 до установки |
-| `scriptlet failed` на seed | в root нет `/bin/sh` | двухфазный seed с `--noscripts` |
+| `%prein/%post ... exit status 127`, `cpio: open` на `/lib64/...` | смонтированы `proc`/`sys`: `filesystem` не может сделать `chown /proc`, `glibc-core` не распаковывается | адаптер снимает `proc`/`sys` перед установкой (12.3) |
+| `cpio: chown` на `/proc` | то же | то же |
 | `file ... conflicts` | root не пустой | новый чистый каталог |
 | `NOKEY` / `signature ... BAD` | ключи не импортированы | `rpmkeys --root ... --import`, сверить p11 |
 | `Release file expired` | неверное время/зеркало | проверить `date`, выбрать живое зеркало |
@@ -1098,12 +1157,16 @@ sudo env WORK_DIR=/mnt/altos OUT_DIR=/mnt/altos/out \
 
 ## 16. Что дальше
 
-1. Оформить `apt-rpm-adapter` по правилам раздела 12: aptbox в `tools`,
-   ключи из доверенного bundle, пустой root, `/tmp/.private`.
-2. Добавить `generators/systemd.gen` — без него декларация `boot.pid1`
+1. Перенести в конвейер настройку rootfs (локаль, hostname, время,
+   `machine-id`, `/sbin/init`) и включение сервисов — сейчас это делает
+   только скрипт из раздела 15.
+2. Добавить генерацию manifest, архива и публикацию в `/alt/stratas`
+   отдельным шагом или операцией backend.
+3. Добавить `generators/systemd.gen` — без него декларация `boot.pid1`
    типа `systemd` не заработает.
-3. Прогнать `staging-run` на чистом root и сверить manifest с эталонным.
-4. Перенести в конвейер то, что пока делается руками: включение сервисов,
-   manifest, архив, публикация в `/alt/stratas`.
-5. Сверить список пакетов с `alt-stratum.json` и зафиксировать seed-набор
-   в декларации страты.
+4. Зафиксировать seed-набор (`basesystem`, `interactivesystem`, базовые
+   пакеты) в декларации страты, чтобы `configuration-alt.alt` и скрипт
+   не расходились.
+5. Проверить `inspect` и `sync` адаптера на реальном ALT-хосте и описать
+   повторный запуск на частично заполненном root (сейчас допустим только
+   чистый каталог).
