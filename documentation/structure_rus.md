@@ -22,7 +22,7 @@ altos/
 
 ## -- Используемые инструменты --:
 
-- Go — altval, Module Engine, resolver, Backend Engine, Privileged Executor и текущий XBPS-адаптер.
+- Go — altval, Module Engine, resolver, Backend Engine, Privileged Executor и адаптеры XBPS и APT-RPM.
 - Bash — staging-run и ранее созданный bootstrap/упаковщик Void.
 - Zig — планируемый alt-engine; интеграция с рабочим конвейером не подтверждена.
 - TUI — выбран формат инсталлятора; конкретная технология пока не выбрана. JES развивается отдельно и переходит с Quickshell/QML на VW (C++/Vulkan); это не зависимость первой ISO.
@@ -47,7 +47,7 @@ AltOS объединяет декларативный подход NixOS и ид
 
 ### 2.1 Слои и страты
 
-Базовый слой отвечает за загрузку, ядро, initramfs и системную интеграцию. Страта содержит собственный userspace, пакетную базу и ABI. Первая реализованная интеграция — Void x86_64/glibc с XBPS и runit. ALT p11/Sisyphus, другие RPM/APT-бэкенды и Flatpak остаются направлениями разработки. Выбор механизма разрешения зависимостей ALT (APT-RPM, dnf5/libsolv или иной) требует проверки совместимости; он не утверждён. Несовместимые каналы и ABI нельзя произвольно смешивать внутри страты.
+Базовый слой отвечает за загрузку, ядро, initramfs и системную интеграцию. Страта содержит собственный userspace, пакетную базу и ABI. Реализованы Void x86_64/glibc с XBPS и runit и ALT p11 x86_64/glibc с APT-RPM и systemd. Другие RPM/APT-бэкенды (в том числе dnf5/libsolv) и Flatpak остаются направлениями разработки. Несовместимые каналы и ABI нельзя произвольно смешивать внутри страты.
 
 ### 2.2 Реализованный конвейер
 
@@ -55,7 +55,7 @@ AltOS объединяет декларативный подход NixOS и ид
 .alt → Module Engine → IR → Resolve / BuildPlan
      → Backend Request (JSON, без root)
      → Privileged Executor (root, policy.json)
-     → Staging Manager → XBPS adapter → rootfs
+     → Staging Manager → backend (XBPS / APT-RPM) → rootfs
 ```
 
 Backend Protocol v1 использует JSON; диагностические логи идут в stderr. Запрос — проекция BuildPlan без путей к исполняемым файлам. Executor v0.5 принимает один запрос через stdin и сверяет его со статической административной политикой `/etc/altos-executor/policy.json`. Runner, backend и инструменты размещаются в root-controlled runtime `/opt/altos-executor`. Прямой privileged backend mode через altval заблокирован; непривилегированный режим сохранён для mock-тестов.
@@ -64,7 +64,7 @@ Staging Manager создаёт отдельный mount namespace, минима�
 
 Это не security sandbox и не аудированная граница безопасности: доверенные скриплеты выполняются с root, полноценная изоляция процессов и сети отсутствует. Не делегировать executor через passwordless sudo. Независимое подтверждение происхождения ключа остаётся открытым.
 
-Скриплеты XBPS выполняются во время сборки rootfs, до публикации. Общая политика скриплетов других бэкендов и активации ещё не определена.
+Скриплеты XBPS и RPM выполняются во время сборки rootfs, до публикации. Общая политика скриплетов других бэкендов и активации ещё не определена.
 
 ### 2.3 Store, FHS и поколения (проект)
 
@@ -140,6 +140,7 @@ Module Engine поддерживает рекурсивные импорты, д
 | B. Module Engine / eval / plan | Работает, семантика и типизация неполны |
 | C1. Bootstrap и упаковка Void | Ранее проверены распаковка и целостность; автоматизация скрипта выполнена |
 | C2. Backend Protocol и XBPS | Реальная установка проверена |
+| C2b. Backend APT-RPM и ALT p11 | Реальная установка проверена в VM: 686 пакетов |
 | C3. Staging Manager | Проверен на NixOS и Void |
 | F0.1. Универсальный staging | Функционально проверен |
 | F0.2. Trust bundle | Функционально проверен; независимая проверка происхождения ключа открыта |
