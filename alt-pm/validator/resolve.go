@@ -48,6 +48,9 @@ type BuildPlan struct {
 	InitrdModules []string               `json:"initrdModules,omitempty"`
 	TargetOS      string                 `json:"targetOs"`
 	TargetLibc    string                 `json:"targetLibc"`
+	Hostname      string                 `json:"hostname"`
+	Locale        string                 `json:"locale"`
+	Timezone      string                 `json:"timezone"`
 	Pid1          Pid1Spec               `json:"pid1"`
 	Strata        map[string]StratumSpec `json:"strata"`
 	Managers      map[string]string      `json:"managers"`
@@ -72,6 +75,9 @@ func Resolve(stratasIR, hwIR, cfgIR []IREntry) (*BuildPlan, []error) {
 			ProfilesDir: "/alt/profiles",
 			RuntimeDir:  "/alt/runtime",
 		},
+		Hostname:      "altos",
+		Locale:        "ru_RU.UTF-8",
+		Timezone:      "Europe/Moscow",
 		Strata:        map[string]StratumSpec{},
 		Managers:      map[string]string{},
 		PackagesByMgr: map[string][]string{},
@@ -262,6 +268,21 @@ func Resolve(stratasIR, hwIR, cfgIR []IREntry) (*BuildPlan, []error) {
 		collectManagerPackages(e.Path, e.Pos, e.Value, plan, &errs)
 
 		switch {
+		case e.Path == "general.hostname":
+			if s, ok := toScalarStr(e.Value); ok && s != "" {
+				recordOnce(seenCfgField, e.Path, e.Pos, s)
+				plan.Hostname = s
+			}
+		case e.Path == "general.locale":
+			if s, ok := toScalarStr(e.Value); ok && s != "" {
+				recordOnce(seenCfgField, e.Path, e.Pos, s)
+				plan.Locale = s
+			}
+		case e.Path == "general.timezone":
+			if s, ok := toScalarStr(e.Value); ok && s != "" {
+				recordOnce(seenCfgField, e.Path, e.Pos, s)
+				plan.Timezone = s
+			}
 		case e.Path == "services.sshd.enable":
 			if b, ok := toBool(e.Value); ok {
 				recordOnce(seenCfgField, e.Path, e.Pos, b)

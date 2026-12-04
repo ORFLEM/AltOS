@@ -3,4 +3,6 @@
  boot.kernel { variant = linux-zen; initrdModules = [nvme, ahci, btrfs]; };
  boot.pid1 { type = runit; generator = ./runit.gen; };
  general.hostname = lib.mk.default: 'localhost';
+ general.locale = lib.mk.default: 'ru_RU.UTF-8';
+ general.timezone = lib.mk.default: 'Europe/Moscow';
 }

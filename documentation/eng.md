@@ -91,9 +91,9 @@ The intended system integrates selected package ecosystems into a common environ
 - v0.4–v0.4.1: generic staging, trust bundle and retry after sync failure tested on NixOS; mocks reject unknown or modified keys.
 - v0.5: separate executor tested in a Void VM (QEMU/KVM, runit, Btrfs, SSH). After a DNS failure, 136 packages were installed; ownership, sudo 4755, OpenSSH triggers, chroot and absence of visible leftover mounts checked. pkgdb detected a corrupted Unicode certificate filename.
 - v0.5.1: C.UTF-8 executor environment fixed the filename; clean build with existing cache: 0 downloaded, 136 installed and configured, `{"protocol":"1","ok":true}`. `xbps-pkgdb -a` printed no errors; its exit status was not separately recorded. Full metadata recheck after the fix is not recorded.
-- ALT p11 (2026-12-02): `executor → staging-run → apt-rpm-adapter` installed 686 packages into a clean root with no errors; the manifest matched the manual build by names (only `libpcsclite` differs, updated on the mirror). `chroot` and `/etc/os-release` verified.
+- ALT p11 (2026-12-02): `executor → staging-run → apt-rpm-adapter` installed 686 packages into a clean root with no errors; the manifest matched the manual build by names (only `libpcsclite` differs, updated on the mirror). `chroot` and `/etc/os-release` verified. The reconfigure phase runs inside the adapter: hostname, locale, time, empty `machine-id`, `/sbin/init` and enabling `sshd`/`NetworkManager`, all taken from the request's `configure` block.
 
-Open issues: intermittent DNS failure, false-success XBPS sync, partial-install recovery, rootfs manifest, independent signing-key provenance, executor audit, input pinning and actual kernel selection. For ALT the pipeline still lacks system configuration, service enabling, manifest, archive and `systemd.gen`. No standalone boot has been verified.
+Open issues: intermittent DNS failure, false-success XBPS sync, partial-install recovery, rootfs manifest, independent signing-key provenance, executor audit, input pinning and actual kernel selection. For ALT the pipeline still lacks the manifest, archive, publishing to `/alt/stratas` and `systemd.gen`. No standalone boot has been verified.
 
 ## -- Building *AltOS* --:
 

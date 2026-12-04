@@ -17,15 +17,21 @@ type BackendSpec struct {
 	Operations                          map[string]bool
 	StagingRunner                       string
 }
+type BackendConfigure struct {
+	Hostname string `json:"hostname"`
+	Locale   string `json:"locale"`
+	Timezone string `json:"timezone"`
+}
 type BackendRequest struct {
-	Protocol   string   `json:"protocol"`
-	Operation  string   `json:"operation"`
-	Root       string   `json:"root"`
-	Cache      string   `json:"cache"`
-	Tools      string   `json:"tools"`
-	Arch       string   `json:"arch"`
-	Repository string   `json:"repository"`
-	Packages   []string `json:"packages"`
+	Protocol   string            `json:"protocol"`
+	Operation  string            `json:"operation"`
+	Root       string            `json:"root"`
+	Cache      string            `json:"cache"`
+	Tools      string            `json:"tools"`
+	Arch       string            `json:"arch"`
+	Repository string            `json:"repository"`
+	Packages   []string          `json:"packages"`
+	Configure  *BackendConfigure `json:"configure,omitempty"`
 }
 type BackendResponse struct {
 	Protocol string `json:"protocol"`
@@ -155,8 +161,25 @@ func BackendRequestFromPlan(plan *BuildPlan, manager, root, cache, tools, arch, 
 	if arch == "" || repo == "" {
 		return r, fmt.Errorf("architecture and repository required")
 	}
+	if plan.Hostname == "" || plan.Locale == "" || plan.Timezone == "" {
+		return r, fmt.Errorf("hostname, locale and timezone required")
+	}
 	if s.OS != plan.TargetOS || s.Libc != plan.TargetLibc {
 		return r, fmt.Errorf("ABI mismatch")
 	}
-	return BackendRequest{Protocol: "1", Operation: "install", Root: root, Cache: cache, Tools: tools, Arch: arch, Repository: repo, Packages: append([]string(nil), plan.PackagesByMgr[manager]...)}, nil
+	return BackendRequest{
+		Protocol:   "1",
+		Operation:  "install",
+		Root:       root,
+		Cache:      cache,
+		Tools:      tools,
+		Arch:       arch,
+		Repository: repo,
+		Packages:   append([]string(nil), plan.PackagesByMgr[manager]...),
+		Configure: &BackendConfigure{
+			Hostname: plan.Hostname,
+			Locale:   plan.Locale,
+			Timezone: plan.Timezone,
+		},
+	}, nil
 }

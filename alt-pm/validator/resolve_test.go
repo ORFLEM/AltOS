@@ -200,3 +200,57 @@ func TestResolveVoidRunitGlibcPrototype(t *testing.T) {
 		t.Fatalf("ожидалось 2 сервиса, получено %d: %#v", len(plan.Services), plan.Services)
 	}
 }
+
+func TestResolveGeneralSettings(t *testing.T) {
+	stratasIR := mustIR(t, `{
+		stratas.test.manager = "apt-rpm";
+		stratas.test.abi.os = "linux";
+		stratas.test.abi.libc = "gnu";
+		managers.apt-rpm = "test";
+	}`)
+
+	hwIR := mustIR(t, `{
+		target.abi.os = "linux";
+		target.abi.libc = "gnu";
+		boot.pid1.type = "systemd";
+		boot.pid1.generator = "./generators/systemd.gen";
+	}`)
+
+	cfgIR := mustIR(t, `{
+		general.hostname = "alt-test";
+		general.locale = "en_US.UTF-8";
+		general.timezone = "UTC";
+	}`)
+
+	plan, errs := Resolve(stratasIR, hwIR, cfgIR)
+	if len(errs) > 0 {
+		t.Fatalf("неожиданные ошибки Resolve: %v", errs)
+	}
+	if plan.Hostname != "alt-test" || plan.Locale != "en_US.UTF-8" || plan.Timezone != "UTC" {
+		t.Fatalf("неверные general-настройки: %q %q %q", plan.Hostname, plan.Locale, plan.Timezone)
+	}
+}
+
+func TestResolveGeneralSettingsDefaults(t *testing.T) {
+	stratasIR := mustIR(t, `{
+		stratas.test.manager = "apt-rpm";
+		stratas.test.abi.os = "linux";
+		stratas.test.abi.libc = "gnu";
+		managers.apt-rpm = "test";
+	}`)
+
+	hwIR := mustIR(t, `{
+		target.abi.os = "linux";
+		target.abi.libc = "gnu";
+		boot.pid1.type = "systemd";
+		boot.pid1.generator = "./generators/systemd.gen";
+	}`)
+
+	plan, errs := Resolve(stratasIR, hwIR, mustIR(t, `{}`))
+	if len(errs) > 0 {
+		t.Fatalf("неожиданные ошибки Resolve: %v", errs)
+	}
+	if plan.Hostname != "altos" || plan.Locale != "ru_RU.UTF-8" || plan.Timezone != "Europe/Moscow" {
+		t.Fatalf("неверные значения по умолчанию: %q %q %q", plan.Hostname, plan.Locale, plan.Timezone)
+	}
+}

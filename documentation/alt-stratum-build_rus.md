@@ -9,9 +9,9 @@
 > Адаптер `apt-rpm`, toolroot, trust bundle и ALT-декларация реализованы:
 > `executor` → `staging-run` → `apt-rpm-adapter` ставит на чистый root
 > 686 пакетов без ошибок, manifest совпадает с эталонным по составу.
-> В конвейер пока не перенесены настройка системы (локаль, hostname, время,
-> `machine-id`), включение сервисов, публикация manifest/архива и генератор
-> `systemd.gen`.
+> Фаза reconfigure (hostname, локаль, время, `machine-id`, включение
+> сервисов) выполняется адаптером. В конвейере пока нет публикации
+> manifest/архива и генератора `systemd.gen`.
 >
 > **Проверено** на ALT Workstation 11.1 Live ISO x86_64 (2025-08-20) с
 > репозиторием `p11/branch` по состоянию на 2026-12-02. Имена пакетов и
@@ -63,9 +63,12 @@ executor → staging-run → apt-rpm-adapter → apt-rpm
 | Ошибок распаковки и скриптлетов | 0 |
 | Манифест | совпадает с эталонным по именам; отличается только версия `libpcsclite` (обновилась на зеркале) |
 | Проверка `chroot` | `/bin/sh` запускается, `/etc/os-release` создан |
+| Reconfigure | `hostname`, `locale.conf`, `localtime`, пустой `machine-id`; включены `sshd` и `NetworkManager` |
+| Сверка с ручным rootfs | конфигурационных пробелов нет; остались пакетные и runtime-файлы |
 
-Адаптер не воспроизводит шаги 8–10 (локаль, hostname, сервисы, архив):
-это отдельный слой конфигурации, которого пока нет ни у Void, ни у ALT.
+Шаги 8 (настройка системы и сервисы) адаптер теперь выполняет сам из блока
+`configure` (раздел 12.10). Шаги 9–11 (проверки, manifest и архив) остаются
+за скриптом раздела 15.
 
 ---
 
@@ -937,8 +940,14 @@ apt-rpm:
   generator = ./generators/systemd.gen;
  };
  general.hostname = lib.mk.default: 'localhost';
+ general.locale = lib.mk.default: 'ru_RU.UTF-8';
+ general.timezone = lib.mk.default: 'Europe/Moscow';
 }
 ```
+
+Эти три поля резолвер переносит в `configure` запроса, а адаптер применяет их
+после установки (раздел 12.10). `general.hostname` в `configuration-alt.alt`
+перекрывает значение по умолчанию через `lib.mk.force`.
 
 Для `systemd` нужен `generators/systemd.gen`: в `gen_engine.go` тип
 `systemd` уже поддержан, но готового генератора в `example-etc` нет.
@@ -959,7 +968,12 @@ apt-rpm:
     "repository": "http://ftp.altlinux.org/pub/distributions/ALTLinux/p11/branch",
     "packages": ["basesystem", "interactivesystem", "systemd", "openssh-server",
                  "NetworkManager", "tzdata", "iproute2", "iputils", "sudo",
-                 "glibc-locales"]
+                 "glibc-locales"],
+    "configure": {
+      "hostname": "altos",
+      "locale": "ru_RU.UTF-8",
+      "timezone": "Europe/Moscow"
+    }
   },
   "runner": "/opt/altos-executor/staging-run",
   "backend": "/opt/altos-executor/apt-rpm-adapter"
@@ -967,8 +981,10 @@ apt-rpm:
 ```
 
 Executor сверяет запрос с политикой **по полям**: `protocol`, `operation`,
-`root`, `cache`, `tools`, `arch`, `repository` должны совпасть точно, а
-`packages` — быть подмножеством allowlist.
+`root`, `cache`, `tools`, `arch`, `repository` должны совпасть точно,
+`packages` — быть подмножеством allowlist, а `configure` — совпасть целиком
+(все три поля). Запрос генерирует `altval`; `configure` он берёт из
+`general.hostname`, `general.locale` и `general.timezone`.
 
 ### 12.7 Запуск
 
@@ -1026,12 +1042,31 @@ SSL_CA_CERT_PATH=/etc/ssl/certs
 хосте executor или правка списка путей в `executor/main.go`. Это известное
 ограничение, а не ошибка ALT-страты.
 
-### 12.10 Чего в конвейере пока нет
+### 12.10 Фаза reconfigure
 
-Адаптер ставит пакеты, но не завершает сборку страты: нет `reconfigure`,
-включения сервисов, генерации manifest, архива и публикации в `/alt/stratas`.
-Сейчас это делается вручную (разделы 8–10) и должно быть перенесено в backend
-или отдельный шаг.
+После успешной установки адаптер доводит rootfs до состояния страты. Фаза
+идемпотентна и выполняется внутри той же операции `install` — отдельной
+операцией её не сделать, потому что `staging-run` отвергает уже заполненный
+root (раздел 12.8).
+
+Что делает адаптер:
+
+- пишет `/etc/hostname` и `/etc/locale.conf` из `configure`;
+- ставит `/etc/localtime` ссылкой на `/usr/share/zoneinfo/<timezone>`;
+- обнуляет `/etc/machine-id` и удаляет `/var/lib/dbus/machine-id`, чтобы
+  каждый клон генерировал свой id;
+- удаляет host-ключи sshd — они создаются при первом старте;
+- проверяет `/sbin/init` и, если его нет, ставит ссылку на systemd;
+- включает сервисы, производные от пакетов: `openssh-server` → `sshd.service`,
+  `NetworkManager` → `NetworkManager.service`. Используется
+  `systemctl --root=<root>`, то есть код цели не исполняется.
+
+Пустые поля `configure` отвергаются, а не заменяются дефолтами: дефолты живут
+в резолвере (`altos`, `ru_RU.UTF-8`, `Europe/Moscow`). Неизвестная зона или
+отсутствующий unit — ошибка сборки, а не тихий пропуск.
+
+Чего в конвейере пока нет: генерации manifest, архива и публикации в
+`/alt/stratas`. Это по-прежнему делает скрипт раздела 15.
 
 ---
 
@@ -1157,19 +1192,16 @@ sudo env WORK_DIR=/mnt/altos OUT_DIR=/mnt/altos/out \
 
 ## 16. Что дальше
 
-1. Перенести в конвейер настройку rootfs (локаль, hostname, время,
-   `machine-id`, `/sbin/init`) и включение сервисов — сейчас это делает
-   только скрипт из раздела 15.
-2. Добавить генерацию manifest, архива и публикацию в `/alt/stratas`
+1. Добавить генерацию manifest, архива и публикацию в `/alt/stratas`
    отдельным шагом или операцией backend.
-3. Добавить `generators/systemd.gen` — без него декларация `boot.pid1`
+2. Добавить `generators/systemd.gen` — без него декларация `boot.pid1`
    типа `systemd` не заработает.
-4. Зафиксировать seed-набор (`basesystem`, `interactivesystem`, базовые
+3. Зафиксировать seed-набор (`basesystem`, `interactivesystem`, базовые
    пакеты) в декларации страты, чтобы `configuration-alt.alt` и скрипт
    не расходились.
-5. Проверить `inspect` и `sync` адаптера на реальном ALT-хосте и описать
-   повторный запуск на частично заполненном root (сейчас допустим только
-   чистый каталог).
+4. Проверить `inspect` и `sync` адаптера на реальном ALT-хосте (executor
+   пока пропускает только `install`) и описать повторный запуск на частично
+   заполненном root (сейчас допустим только чистый каталог).
 
 Оговорка о воспроизводимости: `sha256` архива не совпадает между двумя
 сборками — `tar` сохраняет mtime и порядок обхода. Стабильный артефакт для

@@ -15,15 +15,21 @@ import (
 
 const policyPath = "/etc/altos-executor/policy.json"
 
+type Configure struct {
+	Hostname string `json:"hostname"`
+	Locale   string `json:"locale"`
+	Timezone string `json:"timezone"`
+}
 type Request struct {
-	Protocol   string   `json:"protocol"`
-	Operation  string   `json:"operation"`
-	Root       string   `json:"root"`
-	Cache      string   `json:"cache"`
-	Tools      string   `json:"tools"`
-	Arch       string   `json:"arch"`
-	Repository string   `json:"repository"`
-	Packages   []string `json:"packages"`
+	Protocol   string     `json:"protocol"`
+	Operation  string     `json:"operation"`
+	Root       string     `json:"root"`
+	Cache      string     `json:"cache"`
+	Tools      string     `json:"tools"`
+	Arch       string     `json:"arch"`
+	Repository string     `json:"repository"`
+	Packages   []string   `json:"packages"`
+	Configure  *Configure `json:"configure,omitempty"`
 }
 type Policy struct {
 	Request Request `json:"request"`
@@ -83,9 +89,15 @@ func tree(p string) error {
 		return trusted(q, d.IsDir())
 	})
 }
+func sameConfigure(x, y *Configure) bool {
+	if x == nil || y == nil {
+		return x == y
+	}
+	return x.Hostname == y.Hostname && x.Locale == y.Locale && x.Timezone == y.Timezone
+}
 func validate(r Request, p Policy) error {
 	a := p.Request
-	if r.Protocol != "1" || r.Operation != "install" || a.Protocol != r.Protocol || a.Operation != r.Operation || r.Root != a.Root || r.Cache != a.Cache || r.Tools != a.Tools || r.Arch != a.Arch || r.Repository != a.Repository {
+	if r.Protocol != "1" || r.Operation != "install" || a.Protocol != r.Protocol || a.Operation != r.Operation || r.Root != a.Root || r.Cache != a.Cache || r.Tools != a.Tools || r.Arch != a.Arch || r.Repository != a.Repository || !sameConfigure(r.Configure, a.Configure) {
 		return fmt.Errorf("request outside administrator policy")
 	}
 	if len(r.Packages) == 0 || len(r.Packages) > len(a.Packages) {
