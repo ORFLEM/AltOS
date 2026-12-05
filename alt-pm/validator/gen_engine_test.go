@@ -201,3 +201,74 @@ WantedBy=multi-user.target
 		t.Fatalf("не найден сгенерированный файл sshd.service в %#v", arts)
 	}
 }
+
+func TestRenderSystemdGeneratorFile(t *testing.T) {
+	ir, err := EvaluateModules("../example-etc/generators/systemd.gen", StandardLib())
+	if err != nil {
+		t.Fatalf("EvaluateModules systemd.gen: %v", err)
+	}
+	spec, err := ParseInitSpec(ir, Pid1Spec{Type: "systemd"})
+	if err != nil {
+		t.Fatalf("ParseInitSpec systemd.gen: %v", err)
+	}
+	if spec.Pid1Bin != "/lib/systemd/systemd" {
+		t.Fatalf("ожидался pid1.bin=/lib/systemd/systemd, получено %q", spec.Pid1Bin)
+	}
+	if spec.ServiceDir != "/etc/systemd/system" {
+		t.Fatalf("ожидался service_dir=/etc/systemd/system, получено %q", spec.ServiceDir)
+	}
+
+	arts, err := RenderServices(spec, []ServiceIR{
+		{
+			Name:    "sshd",
+			Exec:    "/usr/bin/sshd -D",
+			Env:     map[string]string{"SSH_OPTS": "-e"},
+			After:   []string{"network"},
+			Restart: "always",
+		},
+		{
+			Name:    "seed",
+			Exec:    "/bin/sh /etc/altos/seed.sh",
+			Restart: "no",
+		},
+	})
+	if err != nil {
+		t.Fatalf("RenderServices systemd.gen: %v", err)
+	}
+
+	units := map[string]string{}
+	for _, a := range arts {
+		if a.Kind == "file" {
+			units[filepath.Base(a.Path)] = a.Content
+		}
+	}
+	sshd := units["sshd.service"]
+	for _, want := range []string{
+		"Type=simple",
+		"Restart=always",
+		"Environment=\"SSH_OPTS=-e\"",
+		"After=network.target",
+		"ExecStart=/usr/bin/sshd -D",
+	} {
+		if !strings.Contains(sshd, want) {
+			t.Fatalf("в sshd.service нет %q:\n%s", want, sshd)
+		}
+	}
+	seed := units["seed.service"]
+	if !strings.Contains(seed, "Type=oneshot") || !strings.Contains(seed, "Restart=no") {
+		t.Fatalf("неверный юнит для restart=no:\n%s", seed)
+	}
+	if strings.Contains(seed, "After=") {
+		t.Fatalf("для сервиса без зависимостей не должно быть After=:\n%s", seed)
+	}
+
+	links := map[string]string{}
+	for _, a := range arts {
+		if a.Kind == "symlink" {
+			links[filepath.Base(a.Path)] = a.Target
+		}
+	}
+	if !strings.HasSuffix(links["sshd.service"], "/etc/systemd/system/sshd.service") {
+		t.Fatalf("неверная цель wants-симлинка: %q", links["sshd.service"])
+	}
+}

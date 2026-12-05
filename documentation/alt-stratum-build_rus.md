@@ -10,8 +10,11 @@
 > `executor` → `staging-run` → `apt-rpm-adapter` ставит на чистый root
 > 686 пакетов без ошибок, manifest совпадает с эталонным по составу.
 > Фаза reconfigure (hostname, локаль, время, `machine-id`, включение
-> сервисов) выполняется адаптером. В конвейере пока нет публикации
-> manifest/архива и генератора `systemd.gen`.
+> сервисов) выполняется адаптером. Manifest, описание, архив, `sha256` и
+> публикация в `/alt/stratas` вынесены в операцию backend `finalize`,
+> а `generators/systemd.gen` добавлен в `example-etc`. `finalize` проверен
+> на готовом 686-пакетном rootfs через executor: manifest 686 строк,
+> архив и `sha256` созданы, `zstd -t` и публикация прошли.
 >
 > **Проверено** на ALT Workstation 11.1 Live ISO x86_64 (2025-08-20) с
 > репозиторием `p11/branch` по состоянию на 2026-12-02. Имена пакетов и
@@ -67,8 +70,8 @@ executor → staging-run → apt-rpm-adapter → apt-rpm
 | Сверка с ручным rootfs | конфигурационных пробелов нет; остались пакетные и runtime-файлы |
 
 Шаги 8 (настройка системы и сервисы) адаптер теперь выполняет сам из блока
-`configure` (раздел 12.10). Шаги 9–11 (проверки, manifest и архив) остаются
-за скриптом раздела 15.
+`configure` (раздел 12.10). Шаги 9–11 (проверки, manifest, архив и
+публикация) вынесены в отдельную операцию backend `finalize` (раздел 12.11).
 
 ---
 
@@ -927,9 +930,12 @@ apt-rpm:
 ```
 
 `system.packages` — тот же набор, что в `BASE_PACKAGES` скрипта из раздела 15,
-поэтому manifest совпадает с ручной сборкой.
+поэтому manifest совпадает с ручной сборкой. Совпадение списков проверяет
+`alt-pm/tests/mock-integration-apt-rpm.sh`: декларация считается источником
+истины, а скрипт не может незаметно разойтись с ней.
 
-`alt-pm/example-etc/hardware-conf.alt`:
+Чтобы перейти на systemd, замените блок `boot.pid1` в
+`alt-pm/example-etc/hardware-conf.alt` на:
 
 ```
 {
@@ -949,8 +955,10 @@ apt-rpm:
 после установки (раздел 12.10). `general.hostname` в `configuration-alt.alt`
 перекрывает значение по умолчанию через `lib.mk.force`.
 
-Для `systemd` нужен `generators/systemd.gen`: в `gen_engine.go` тип
-`systemd` уже поддержан, но готового генератора в `example-etc` нет.
+Для `systemd` нужен `generators/systemd.gen`. Он лежит в
+`alt-pm/example-etc/generators/systemd.gen`: тип `systemd` поддержан
+`gen_engine.go`, а файл задаёт unit, wants-симлинк и переменные
+`ServiceType`, `RestartPolicy`, `AfterUnits`, `Environment`.
 
 ### 12.6 Политика executor
 
@@ -981,10 +989,15 @@ apt-rpm:
 ```
 
 Executor сверяет запрос с политикой **по полям**: `protocol`, `operation`,
-`root`, `cache`, `tools`, `arch`, `repository` должны совпасть точно,
-`packages` — быть подмножеством allowlist, а `configure` — совпасть целиком
-(все три поля). Запрос генерирует `altval`; `configure` он берёт из
+`root`, `cache`, `tools`, `arch`, `repository`, `stratum`, `configure` и
+`finalize` должны совпасть точно, а `packages` — быть подмножеством
+allowlist. Запрос генерирует `altval`; `configure` он берёт из
 `general.hostname`, `general.locale` и `general.timezone`.
+
+Политика разрешает ровно одну операцию. Для установки это `install`, для
+упаковки уже готового rootfs — `finalize` (отдельный policy-файл или
+обновлённое поле `operation`). `Stratum` в запросе — имя каталога публикации,
+по умолчанию имя страты из плана (`altlinux`).
 
 ### 12.7 Запуск
 
@@ -1009,6 +1022,25 @@ sudo /opt/altos-executor/alt-executor < request.json
 ```
 
 Успех — `{"protocol":"1","ok":true}` и 686 пакетов в целевом root.
+
+Упаковка готового rootfs выполняется отдельной операцией `finalize`:
+
+```bash
+./alt-pm/validator/altval -backend-request=apt-rpm -finalize \
+  -output /mnt/altos-stage/out \
+  -publish /alt/stratas/altlinux \
+  -root /mnt/altos-stage/root \
+  -cache /mnt/altos-stage/cache \
+  -tools /opt/altos-executor/tools \
+  alt-pm/example-etc/configuration-alt.alt > finalize.json
+
+sudo /opt/altos-executor/alt-executor < finalize.json
+```
+
+Для этой операции в policy должен стоять `"operation": "finalize"` вместе с
+теми же `stratum`, `finalize.output` и `finalize.publish`, что в запросе.
+Executor вызывает backend напрямую: `staging-run` не нужен и отверг бы
+заполненный root.
 
 ### 12.8 Ограничения `staging-run`
 
@@ -1065,8 +1097,62 @@ root (раздел 12.8).
 в резолвере (`altos`, `ru_RU.UTF-8`, `Europe/Moscow`). Неизвестная зона или
 отсутствующий unit — ошибка сборки, а не тихий пропуск.
 
-Чего в конвейере пока нет: генерации manifest, архива и публикации в
-`/alt/stratas`. Это по-прежнему делает скрипт раздела 15.
+Reconfigure остаётся частью `install`: отдельной операцией его не сделать,
+потому что `staging-run` отвергает уже заполненный root. Упаковка вынесена
+в `finalize` и работает поверх готового rootfs (раздел 12.11).
+
+### 12.11 Публикация (операция `finalize`)
+
+Операция `finalize` заменяет шаги 9–11 скрипта раздела 15 и не выполняет
+установку повторно. Запрос содержит те же `root`, `cache`, `tools`,
+`repository`, `arch` и `configure`, плюс:
+
+| Поле | Значение |
+|---|---|
+| `operation` | `finalize` |
+| `stratum` | имя страты, по умолчанию из плана (`altlinux`) |
+| `finalize.output` | каталог для manifest, описания, архива и `sha256` |
+| `finalize.publish` | каталог публикации (по умолчанию `<stratasDir>/<stratum>`) |
+
+Что делает адаптер:
+
+1. проверяет, что root уже установлен: непустой `/etc/os-release` и каталог
+   `var/lib/rpm`; иначе ошибка без упаковки;
+2. снимает manifest через `rpm --root <root> -qa` в формате
+   `NAME EPOCH:VERSION-RELEASE ARCH`, сортирует строки;
+3. пишет `<stratum>-stratum.json` с distro, arch, libc, init, manager,
+   repository, числом пакетов и временем сборки;
+4. упаковывает rootfs в `<stratum>-stratum.tar.zst`
+   (`tar --numeric-owner --xattrs --acls`, без `proc/sys/dev/run/tmp`),
+   проверяет архив через `zstd -t` и считает `sha256`;
+5. публикует все четыре файла атомарно: сначала во временный каталог, затем
+   заменяет каталог публикации.
+
+Пути `output` и `publish` должны быть абсолютными и нормализованными и не
+могут находиться внутри staging root — адаптер и executor проверяют это до
+запуска команд. Публикация не трогает rootfs: установка и упаковка разделены.
+
+### 12.12 Повторный запуск и частично заполненный root
+
+Операции намеренно ведут себя по-разному:
+
+| Операция | Какой root нужен | Как запускается | Повторный запуск |
+|---|---|---|---|
+| `install` | пустой disposable root | через `staging-run` | на частично заполненном root невозможен: runner отвергает непустой/небезопасный root до запуска backend |
+| `sync` | пустой disposable root | через `staging-run` | как `install`: только новый чистый каталог |
+| `inspect` | уже установленный rootfs | напрямую executor → backend | можно повторять; читает rpmdb (`rpm --root -qa`) |
+| `finalize` | уже установленный rootfs (`/etc/os-release`, `var/lib/rpm`) | напрямую executor → backend | можно повторять по готовому rootfs; публикация атомарная |
+
+Практический смысл:
+
+- если `install` прервался и root остался частично заполненным, его нельзя
+  безопасно «доделать» поверх: нужен новый чистый root и новый запуск `install`;
+- кеш (`cache`) можно сохранить — он находится вне rootfs и используется
+  повторно;
+- после успешного `install` можно отдельно запускать `inspect` и `finalize`
+  на том же rootfs;
+- `build-alt-stratum.sh` ведёт себя так же: непустой root отвергается,
+  обход только явный (`ALLOW_NONEMPTY=1`).
 
 ---
 
@@ -1192,16 +1278,18 @@ sudo env WORK_DIR=/mnt/altos OUT_DIR=/mnt/altos/out \
 
 ## 16. Что дальше
 
-1. Добавить генерацию manifest, архива и публикацию в `/alt/stratas`
-   отдельным шагом или операцией backend.
-2. Добавить `generators/systemd.gen` — без него декларация `boot.pid1`
-   типа `systemd` не заработает.
-3. Зафиксировать seed-набор (`basesystem`, `interactivesystem`, базовые
-   пакеты) в декларации страты, чтобы `configuration-alt.alt` и скрипт
-   не расходились.
-4. Проверить `inspect` и `sync` адаптера на реальном ALT-хосте (executor
-   пока пропускает только `install`) и описать повторный запуск на частично
-   заполненном root (сейчас допустим только чистый каталог).
+Seed-набор зафиксирован: `configuration-alt.alt` — источник истины, а
+совпадение `system.packages` с `BASE_PACKAGES` скрипта из раздела 15
+проверяет `alt-pm/tests/mock-integration-apt-rpm.sh`.
+
+Повторный запуск описан в разделе 12.12: `install`/`sync` требуют новый
+чистый disposable root, а `inspect`/`finalize` работают поверх уже готового
+rootfs.
+
+Проверено дополнительно: `inspect` и `sync` прошли через executor в ALT VM.
+`inspect` выполнился поверх готового rootfs и вернул 686 записей `rpm -qa`
+(включая импортированные ключи); `sync` выполнился в disposable staging-root
+через `staging-run`, обновил индексы и завершился `{"ok":true}`.
 
 Оговорка о воспроизводимости: `sha256` архива не совпадает между двумя
 сборками — `tar` сохраняет mtime и порядок обхода. Стабильный артефакт для

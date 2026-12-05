@@ -28,6 +28,9 @@ ARCH="${ARCH:-x86_64}"
 
 SEED_PACKAGES=(basesystem)
 INTERACTIVE_PACKAGES=(interactivesystem)
+# Seed set. Keep in sync with system.packages in
+# alt-pm/example-etc/configuration-alt.alt: the mock integration test compares
+# both lists, so the standalone script and the declaration cannot drift apart.
 BASE_PACKAGES=(
     systemd
     openssh-server

@@ -22,6 +22,10 @@ type BackendConfigure struct {
 	Locale   string `json:"locale"`
 	Timezone string `json:"timezone"`
 }
+type BackendFinalize struct {
+	Output  string `json:"output"`
+	Publish string `json:"publish"`
+}
 type BackendRequest struct {
 	Protocol   string            `json:"protocol"`
 	Operation  string            `json:"operation"`
@@ -32,6 +36,8 @@ type BackendRequest struct {
 	Repository string            `json:"repository"`
 	Packages   []string          `json:"packages"`
 	Configure  *BackendConfigure `json:"configure,omitempty"`
+	Finalize   *BackendFinalize  `json:"finalize,omitempty"`
+	Stratum    string            `json:"stratum,omitempty"`
 }
 type BackendResponse struct {
 	Protocol string `json:"protocol"`
@@ -111,7 +117,7 @@ func (b BackendSpec) Run(ctx context.Context, r BackendRequest) (BackendResponse
 		return out, e
 	}
 	cmd := exec.CommandContext(ctx, b.Executable)
-	if b.StagingRunner != "" {
+	if b.StagingRunner != "" && r.Operation != "finalize" {
 		runner, err := filepath.Abs(b.StagingRunner)
 		if err != nil {
 			return out, err
@@ -135,14 +141,67 @@ func (b BackendSpec) Run(ctx context.Context, r BackendRequest) (BackendResponse
 
 // Resolve the existing BuildPlan mapping without embedding backend names.
 func BackendRequestFromPlan(plan *BuildPlan, manager, root, cache, tools, arch, repo string) (BackendRequest, error) {
+	r, _, err := backendRequestFromPlan(plan, manager, root, cache, tools, arch, repo)
+	return r, err
+}
+
+// OperationRequestFromPlan builds a request for a non-install backend operation
+// (inspect or sync) using the same resolved paths and ABI as the install plan.
+func OperationRequestFromPlan(plan *BuildPlan, manager, operation, root, cache, tools, arch, repo string) (BackendRequest, error) {
+	r, _, err := backendRequestFromPlan(plan, manager, root, cache, tools, arch, repo)
+	if err != nil {
+		return r, err
+	}
+	switch operation {
+	case "inspect":
+		// inspect is read-only over an existing root; no install config needed.
+		r.Operation = operation
+		r.Configure = nil
+	case "sync":
+		// sync updates indexes in a disposable staging root via staging-run.
+		r.Operation = operation
+		r.Configure = nil
+	default:
+		return r, fmt.Errorf("unsupported backend operation %q", operation)
+	}
+	return r, nil
+}
+
+// FinalizeRequestFromPlan builds a finalize request: manifest, description,
+// archive, checksum and publication over an already installed rootfs.
+func FinalizeRequestFromPlan(plan *BuildPlan, manager, root, cache, tools, arch, repo, output, publish string) (BackendRequest, error) {
+	r, name, err := backendRequestFromPlan(plan, manager, root, cache, tools, arch, repo)
+	if err != nil {
+		return r, err
+	}
+	if output == "" {
+		output = filepath.Join(r.Cache, "out")
+	}
+	if publish == "" {
+		publish = filepath.Join(plan.Paths.StratasDir, name)
+	}
+	for _, d := range []string{output, publish} {
+		if !filepath.IsAbs(d) || filepath.Clean(d) == "/" || filepath.Clean(d) != d {
+			return r, fmt.Errorf("absolute clean finalize paths required")
+		}
+	}
+	r.Finalize = &BackendFinalize{Output: output, Publish: publish}
+	r.Stratum = name
+	// Packaging runs over an already installed rootfs; it must never trigger a
+	// second install transaction.
+	r.Operation = "finalize"
+	return r, nil
+}
+
+func backendRequestFromPlan(plan *BuildPlan, manager, root, cache, tools, arch, repo string) (BackendRequest, string, error) {
 	var r BackendRequest
 	name, ok := plan.Managers[manager]
 	if !ok {
-		return r, fmt.Errorf("unknown manager %s", manager)
+		return r, "", fmt.Errorf("unknown manager %s", manager)
 	}
 	s, ok := plan.Strata[name]
 	if !ok {
-		return r, fmt.Errorf("unknown stratum %s", name)
+		return r, "", fmt.Errorf("unknown stratum %s", name)
 	}
 	if arch == "" {
 		arch = plan.TargetArch
@@ -155,17 +214,17 @@ func BackendRequestFromPlan(plan *BuildPlan, manager, root, cache, tools, arch, 
 	}
 	for _, d := range []string{root, cache, tools} {
 		if !filepath.IsAbs(d) || filepath.Clean(d) == "/" {
-			return r, fmt.Errorf("absolute non-root staging/cache/tools paths required")
+			return r, "", fmt.Errorf("absolute non-root staging/cache/tools paths required")
 		}
 	}
 	if arch == "" || repo == "" {
-		return r, fmt.Errorf("architecture and repository required")
+		return r, "", fmt.Errorf("architecture and repository required")
 	}
 	if plan.Hostname == "" || plan.Locale == "" || plan.Timezone == "" {
-		return r, fmt.Errorf("hostname, locale and timezone required")
+		return r, "", fmt.Errorf("hostname, locale and timezone required")
 	}
 	if s.OS != plan.TargetOS || s.Libc != plan.TargetLibc {
-		return r, fmt.Errorf("ABI mismatch")
+		return r, "", fmt.Errorf("ABI mismatch")
 	}
 	return BackendRequest{
 		Protocol:   "1",
@@ -181,5 +240,5 @@ func BackendRequestFromPlan(plan *BuildPlan, manager, root, cache, tools, arch, 
 			Locale:   plan.Locale,
 			Timezone: plan.Timezone,
 		},
-	}, nil
+	}, name, nil
 }

@@ -20,6 +20,10 @@ type Configure struct {
 	Locale   string `json:"locale"`
 	Timezone string `json:"timezone"`
 }
+type Finalize struct {
+	Output  string `json:"output"`
+	Publish string `json:"publish"`
+}
 type Request struct {
 	Protocol   string     `json:"protocol"`
 	Operation  string     `json:"operation"`
@@ -30,6 +34,8 @@ type Request struct {
 	Repository string     `json:"repository"`
 	Packages   []string   `json:"packages"`
 	Configure  *Configure `json:"configure,omitempty"`
+	Finalize   *Finalize  `json:"finalize,omitempty"`
+	Stratum    string     `json:"stratum,omitempty"`
 }
 type Policy struct {
 	Request Request `json:"request"`
@@ -89,18 +95,54 @@ func tree(p string) error {
 		return trusted(q, d.IsDir())
 	})
 }
+
+// Finalize paths are administrator-approved in the policy, so the executor may
+// create them. They must never point back into the staging rootfs.
+func prepareFinalize(r Request) error {
+	f := r.Finalize
+	if f == nil {
+		return nil
+	}
+	for _, d := range []string{f.Output, f.Publish} {
+		if !filepath.IsAbs(d) || filepath.Clean(d) != d || d == "/" {
+			return fmt.Errorf("invalid finalize path %q", d)
+		}
+		if d == r.Root || strings.HasPrefix(d, r.Root+string(os.PathSeparator)) {
+			return fmt.Errorf("finalize path inside staging root: %s", d)
+		}
+		if e := os.MkdirAll(d, 0755); e != nil {
+			return e
+		}
+		if e := trusted(d, true); e != nil {
+			return e
+		}
+	}
+	return nil
+}
 func sameConfigure(x, y *Configure) bool {
 	if x == nil || y == nil {
 		return x == y
 	}
 	return x.Hostname == y.Hostname && x.Locale == y.Locale && x.Timezone == y.Timezone
 }
+func sameFinalize(x, y *Finalize) bool {
+	if x == nil || y == nil {
+		return x == y
+	}
+	return x.Output == y.Output && x.Publish == y.Publish
+}
 func validate(r Request, p Policy) error {
 	a := p.Request
-	if r.Protocol != "1" || r.Operation != "install" || a.Protocol != r.Protocol || a.Operation != r.Operation || r.Root != a.Root || r.Cache != a.Cache || r.Tools != a.Tools || r.Arch != a.Arch || r.Repository != a.Repository || !sameConfigure(r.Configure, a.Configure) {
+	if (r.Operation != "install" && r.Operation != "finalize" && r.Operation != "inspect" && r.Operation != "sync") || (r.Operation == "finalize" && r.Finalize == nil) || r.Protocol != "1" || a.Protocol != r.Protocol || a.Operation != r.Operation || r.Root != a.Root || r.Cache != a.Cache || r.Tools != a.Tools || r.Arch != a.Arch || r.Repository != a.Repository || r.Stratum != a.Stratum || !sameConfigure(r.Configure, a.Configure) || !sameFinalize(r.Finalize, a.Finalize) {
 		return fmt.Errorf("request outside administrator policy")
 	}
-	if len(r.Packages) == 0 || len(r.Packages) > len(a.Packages) {
+	if r.Operation == "inspect" || r.Operation == "sync" {
+		// These operations do not mutate packages by name; keep the fixed plan
+		// package set for exact policy matching.
+		if len(r.Packages) != len(a.Packages) {
+			return fmt.Errorf("invalid package count")
+		}
+	} else if len(r.Packages) == 0 || len(r.Packages) > len(a.Packages) {
 		return fmt.Errorf("invalid package count")
 	}
 	allowed := map[string]bool{}
@@ -153,6 +195,9 @@ func run() error {
 			return e
 		}
 	}
+	if e = prepareFinalize(r); e != nil {
+		return e
+	}
 	for _, q := range []string{p.Runner, p.Backend} {
 		if e = trusted(q, false); e != nil {
 			return e
@@ -167,7 +212,15 @@ func run() error {
 	if e != nil {
 		return e
 	}
-	cmd := exec.Command(p.Runner, r.Root, r.Cache, r.Tools, p.Backend)
+	// The runner prepares a disposable, empty root. Finalize and inspect run
+	// over an already existing rootfs, so the runner would reject them; the
+	// backend is invoked directly after the executor has validated paths above.
+	var cmd *exec.Cmd
+	if r.Operation == "finalize" || r.Operation == "inspect" {
+		cmd = exec.Command(p.Backend)
+	} else {
+		cmd = exec.Command(p.Runner, r.Root, r.Cache, r.Tools, p.Backend)
+	}
 	cmd.Dir = "/"
 	cmd.Env = []string{"PATH=/run/current-system/sw/bin:/usr/bin:/usr/sbin:/bin:/sbin", "HOME=/root", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "SSL_CA_CERT_FILE=/etc/ssl/certs/ca-certificates.crt", "SSL_CA_CERT_PATH=/etc/ssl/certs"}
 	cmd.Stdin = bytes.NewReader(append(data, '\n'))

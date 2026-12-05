@@ -8,14 +8,17 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"syscall"
+	"time"
 )
 
 type Request struct {
@@ -28,6 +31,15 @@ type Request struct {
 	Repository string     `json:"repository"`
 	Packages   []string   `json:"packages"`
 	Configure  *Configure `json:"configure,omitempty"`
+	Finalize   *Finalize  `json:"finalize,omitempty"`
+	Stratum    string     `json:"stratum,omitempty"`
+}
+
+// Finalize carries the paths for the packaging operation. It is required for
+// `finalize` and absent for a plain `install`.
+type Finalize struct {
+	Output  string `json:"output"`
+	Publish string `json:"publish"`
 }
 
 // Configure carries the rootfs settings that cannot be expressed as packages.
@@ -110,8 +122,8 @@ func validateConfigure(r Request) error {
 	if c == nil {
 		return nil
 	}
-	if r.Operation != "install" {
-		return fmt.Errorf("configure requires install")
+	if r.Operation != "install" && r.Operation != "finalize" {
+		return fmt.Errorf("configure requires install or finalize")
 	}
 	if !hostnamePattern.MatchString(c.Hostname) {
 		return fmt.Errorf("invalid hostname %q", c.Hostname)
@@ -121,6 +133,30 @@ func validateConfigure(r Request) error {
 	}
 	if !timezonePattern.MatchString(c.Timezone) || strings.Contains(c.Timezone, "..") {
 		return fmt.Errorf("invalid timezone %q", c.Timezone)
+	}
+	return nil
+}
+
+// Finalize is a separate operation over an already installed rootfs. Both
+// paths must stay outside the staging root so packaging cannot pollute it.
+func validateFinalize(r Request) error {
+	f := r.Finalize
+	if f == nil {
+		return nil
+	}
+	if r.Operation != "finalize" {
+		return fmt.Errorf("finalize requires the finalize operation")
+	}
+	if f.Output == "" || f.Publish == "" {
+		return fmt.Errorf("finalize requires output and publish paths")
+	}
+	for _, p := range []string{f.Output, f.Publish} {
+		if err := cleanPath(p, true); err != nil {
+			return err
+		}
+		if p == r.Root || strings.HasPrefix(p, r.Root+string(os.PathSeparator)) {
+			return fmt.Errorf("finalize path inside staging root: %s", p)
+		}
 	}
 	return nil
 }
@@ -421,13 +457,17 @@ func install(r Request, conf string) error {
 	}
 	// The alt-os-release trigger needs the private tmp directories created
 	// above; retry once if the first transaction still failed to create it.
-	if _, err := os.Stat(filepath.Join(r.Root, "etc/os-release")); err != nil {
+	osReleaseMissing := func() bool {
+		st, err := os.Stat(filepath.Join(r.Root, "etc/os-release"))
+		return err != nil || !st.Mode().IsRegular() || st.Size() == 0
+	}
+	if osReleaseMissing() {
 		fmt.Fprintln(os.Stderr, "WARN: os-release missing, reinstalling alt-os-release")
 		if e := x.run("apt-get", "-c", conf, "install", "-y", "--reinstall", "alt-os-release"); e != nil {
 			fmt.Fprintf(os.Stderr, "WARN: alt-os-release reinstall: %v\n", e)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(r.Root, "etc/os-release")); err != nil {
+	if osReleaseMissing() {
 		return fmt.Errorf("/etc/os-release was not created")
 	}
 	return nil
@@ -524,6 +564,238 @@ func enableServices(root string, units []string) error {
 	return nil
 }
 
+// finalize writes the manifest, description, archive, checksum and optionally
+// publishes a complete set to the stratum directory. It is the pipeline
+// replacement for the manual checks/manifest/archive steps 9-11.
+func finalize(r Request) (string, error) {
+	f := r.Finalize
+	name := r.Stratum
+	if name == "" {
+		name = filepath.Base(f.Publish)
+	}
+	if name == "" || name == "." || name == string(filepath.Separator) {
+		name = "alt"
+	}
+	if !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9+_.-]*$`).MatchString(name) {
+		return "", fmt.Errorf("invalid stratum name %q", name)
+	}
+	for _, d := range []string{f.Output, f.Publish} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			return "", err
+		}
+	}
+	root := r.Root
+	osRelease := filepath.Join(root, "etc/os-release")
+	if st, err := os.Stat(osRelease); err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+		return "", fmt.Errorf("/etc/os-release is missing; install is incomplete")
+	}
+	if st, err := os.Stat(filepath.Join(root, "var/lib/rpm")); err != nil || !st.IsDir() {
+		return "", fmt.Errorf("rpm database is missing; install is incomplete")
+	}
+
+	x := newRunner(r)
+	raw, err := x.output("rpm", "--root", root, "-qa", "--qf", `%{NAME} %{EPOCH}:%{VERSION}-%{RELEASE} %{ARCH}\n`)
+	if err != nil {
+		return "", err
+	}
+	var manifest []string
+	for _, line := range strings.Split(raw, "\n") {
+		if strings.TrimSpace(line) != "" {
+			manifest = append(manifest, line)
+		}
+	}
+	if len(manifest) == 0 {
+		return "", fmt.Errorf("rpm database is empty; nothing to publish")
+	}
+	sort.Strings(manifest)
+
+	manifestPath := filepath.Join(f.Output, name+".manifest")
+	if err := writeFileAtomic(manifestPath, []byte(strings.Join(manifest, "\n")+"\n"), 0644); err != nil {
+		return "", err
+	}
+
+	desc := struct {
+		Name       string `json:"name"`
+		Distro     string `json:"distro"`
+		Arch       string `json:"arch"`
+		Libc       string `json:"libc"`
+		Init       string `json:"init"`
+		Manager    string `json:"manager"`
+		Repository string `json:"repository"`
+		Packages   int    `json:"packages"`
+		Built      string `json:"built"`
+	}{
+		Name:       name,
+		Distro:     altDistro(r.Repository),
+		Arch:       r.Arch,
+		Libc:       "glibc",
+		Init:       "systemd",
+		Manager:    "apt-rpm",
+		Repository: r.Repository,
+		Packages:   len(manifest),
+		Built:      time.Now().UTC().Format(time.RFC3339),
+	}
+	descBytes, err := json.MarshalIndent(desc, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	descPath := filepath.Join(f.Output, name+"-stratum.json")
+	if err := writeFileAtomic(descPath, append(descBytes, '\n'), 0644); err != nil {
+		return "", err
+	}
+
+	archivePath := filepath.Join(f.Output, name+"-stratum.tar.zst")
+	if err := writeArchive(root, archivePath); err != nil {
+		return "", err
+	}
+	if err := exec.Command("zstd", "-t", archivePath).Run(); err != nil {
+		return "", fmt.Errorf("zstd test failed: %w", err)
+	}
+	sum, err := fileSHA256(archivePath)
+	if err != nil {
+		return "", err
+	}
+	shaPath := archivePath + ".sha256"
+	checksum := fmt.Sprintf("%s  %s\n", sum, filepath.Base(archivePath))
+	if err := writeFileAtomic(shaPath, []byte(checksum), 0644); err != nil {
+		return "", err
+	}
+
+	if err := publishArtifacts(f.Publish, []string{manifestPath, descPath, archivePath, shaPath}); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("manifest=%s\ndescription=%s\narchive=%s\nsha256=%s\npublished=%s\n",
+		manifestPath, descPath, archivePath, shaPath, f.Publish), nil
+}
+
+func altDistro(repo string) string {
+	if m := regexp.MustCompile(`/(p[0-9]+)/`).FindStringSubmatch(repo); m != nil {
+		return "ALT " + m[1]
+	}
+	return "ALT"
+}
+
+func writeArchive(root, archive string) error {
+	for _, tool := range []string{"tar", "zstd"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			return fmt.Errorf("%s is required for the finalize phase", tool)
+		}
+	}
+	tarCmd := exec.Command("tar", "--numeric-owner", "--xattrs", "--acls",
+		"--exclude=./proc/*", "--exclude=./sys/*", "--exclude=./dev/*",
+		"--exclude=./run/*", "--exclude=./tmp/*",
+		"-C", root, "-cpf", "-", ".")
+	zstdCmd := exec.Command("zstd", "-19", "-T0", "-f", "-o", archive)
+	pr, pw := io.Pipe()
+	tarCmd.Stdout = pw
+	zstdCmd.Stdin = pr
+	tarCmd.Stderr = os.Stderr
+	zstdCmd.Stderr = os.Stderr
+	if err := zstdCmd.Start(); err != nil {
+		pw.Close()
+		return err
+	}
+	tarErr := tarCmd.Run()
+	if tarErr != nil {
+		pw.CloseWithError(tarErr)
+	} else {
+		pw.Close()
+	}
+	zstdErr := zstdCmd.Wait()
+	if tarErr != nil {
+		return fmt.Errorf("tar: %w", tarErr)
+	}
+	if zstdErr != nil {
+		return fmt.Errorf("zstd: %w", zstdErr)
+	}
+	return nil
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".altos-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	ok = true
+	return nil
+}
+
+func publishArtifacts(dir string, files []string) error {
+	tmp := fmt.Sprintf("%s.tmp-%d", dir, os.Getpid())
+	if err := os.RemoveAll(tmp); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(tmp, 0755); err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	for _, src := range files {
+		if err := copyFile(src, filepath.Join(tmp, filepath.Base(src))); err != nil {
+			return err
+		}
+	}
+	// Only replace the published directory after every artifact exists.
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dir)
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
 func run(r Request) (string, error) {
 	if r.Protocol != "1" {
 		return "", fmt.Errorf("unsupported protocol")
@@ -534,6 +806,9 @@ func run(r Request) (string, error) {
 		}
 	}
 	if err := validateConfigure(r); err != nil {
+		return "", err
+	}
+	if err := validateFinalize(r); err != nil {
 		return "", err
 	}
 	root, e := filepath.EvalSymlinks(r.Root)
@@ -570,6 +845,11 @@ func run(r Request) (string, error) {
 	case "inspect":
 		x := newRunner(r)
 		return x.output("rpm", "--root", root, "-qa")
+	case "finalize":
+		if r.Finalize == nil {
+			return "", fmt.Errorf("finalize requires finalize paths")
+		}
+		return finalize(r)
 	case "sync", "install":
 		uri, err := validateRepository(r.Repository)
 		if err != nil {

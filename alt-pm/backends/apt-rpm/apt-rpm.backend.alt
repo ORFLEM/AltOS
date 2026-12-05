@@ -4,6 +4,6 @@
   version = '0.1';
   protocol = '1';
   executable = './apt-rpm-adapter';
-  operations = [install, inspect, sync];
+  operations = [install, inspect, sync, finalize];
  };
 }

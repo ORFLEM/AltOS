@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -205,14 +207,28 @@ func ApplyArtifacts(rootDir string, artifacts []GeneratedArtifact) error {
 }
 
 func buildServiceVars(spec *InitSpec, svc ServiceIR) map[string]string {
-	var envLines []string
-	for k, v := range svc.Env {
+	envKeys := make([]string, 0, len(svc.Env))
+	for k := range svc.Env {
+		envKeys = append(envKeys, k)
+	}
+	sort.Strings(envKeys)
+
+	var envLines, unitEnv []string
+	for _, k := range envKeys {
+		v := svc.Env[k]
 		envLines = append(envLines, "export "+k+"="+shellQuote(v))
+		unitEnv = append(unitEnv, "Environment="+strconv.Quote(k+"="+v))
 	}
 
-	var depLines []string
+	var depLines, afterUnits []string
 	for _, dep := range svc.After {
 		depLines = append(depLines, "sv check "+shellQuote(dep)+" >/dev/null || exit 1")
+		switch dep {
+		case "network":
+			afterUnits = append(afterUnits, "network.target")
+		default:
+			afterUnits = append(afterUnits, dep+".service")
+		}
 	}
 
 	onceGuard := ""
@@ -220,15 +236,33 @@ func buildServiceVars(spec *InitSpec, svc ServiceIR) map[string]string {
 		onceGuard = "sv once .\n"
 	}
 
+	serviceType := "simple"
+	restartPolicy := "on-failure"
+	if svc.Restart == "no" {
+		serviceType = "oneshot"
+		restartPolicy = "no"
+	} else if svc.Restart == "always" {
+		restartPolicy = "always"
+	}
+
+	afterLine := ""
+	if len(afterUnits) > 0 {
+		afterLine = "After=" + strings.Join(afterUnits, " ") + "\n"
+	}
+
 	return map[string]string{
-		"{{.Name}}":        svc.Name,
-		"{{.Exec}}":        svc.Exec,
-		"{{.ServiceDir}}":  spec.ServiceDir,
-		"{{.ActiveDir}}":   spec.ActiveDir,
-		"{{.LogDir}}":      spec.LogDir,
-		"{{.EnvExports}}":  joinWithTrailingNewline(envLines),
-		"{{.AfterChecks}}": joinWithTrailingNewline(depLines),
-		"{{.OnceGuard}}":   onceGuard,
+		"{{.Name}}":          svc.Name,
+		"{{.Exec}}":          svc.Exec,
+		"{{.ServiceDir}}":    spec.ServiceDir,
+		"{{.ActiveDir}}":     spec.ActiveDir,
+		"{{.LogDir}}":        spec.LogDir,
+		"{{.ServiceType}}":   serviceType,
+		"{{.RestartPolicy}}": restartPolicy,
+		"{{.AfterUnits}}":    afterLine,
+		"{{.Environment}}":   joinWithTrailingNewline(unitEnv),
+		"{{.EnvExports}}":    joinWithTrailingNewline(envLines),
+		"{{.AfterChecks}}":   joinWithTrailingNewline(depLines),
+		"{{.OnceGuard}}":     onceGuard,
 	}
 }
 

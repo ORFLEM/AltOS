@@ -1076,7 +1076,11 @@ func main() {
 	jsonDir := flag.String("json", "", "папка: записать AST каждого валидного файла в <имя>.json")
 	eval := flag.Bool("eval", false, "evaluate module graph")
 	plan := flag.Bool("plan", false, "evaluate and resolve build plan")
-	backend := flag.String("backend-request", "", "emit install request for manager")
+	backend := flag.String("backend-request", "", "emit backend request for manager")
+	operation := flag.String("operation", "", "backend operation: install (default), inspect, sync")
+	finalize := flag.Bool("finalize", false, "include manifest, archive and publish phase")
+	output := flag.String("output", "", "finalize artifact directory (default <cache>/out)")
+	publish := flag.String("publish", "", "finalize publish directory (default <stratasDir>/<stratum>)")
 	root := flag.String("root", "", "disposable staging root")
 	tools := flag.String("tools", "", "native backend tools directory")
 	cache := flag.String("cache", "", "cache override")
@@ -1107,7 +1111,15 @@ func main() {
 			}
 			result = p
 			if *backend != "" {
-				r, err := BackendRequestFromPlan(p, *backend, *root, *cache, *tools, "", "")
+				var r BackendRequest
+				var err error
+				if *finalize {
+					r, err = FinalizeRequestFromPlan(p, *backend, *root, *cache, *tools, "", "", *output, *publish)
+				} else if *operation != "" && *operation != "install" {
+					r, err = OperationRequestFromPlan(p, *backend, *operation, *root, *cache, *tools, "", "")
+				} else {
+					r, err = BackendRequestFromPlan(p, *backend, *root, *cache, *tools, "", "")
+				}
 				if err != nil {
 					fmt.Fprintln(os.Stderr, err)
 					os.Exit(1)

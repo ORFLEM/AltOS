@@ -1,0 +1,36 @@
+# /etc/altos/generators/systemd.gen
+# Генератор сервисов из промежуточного представления (Service IR) в systemd.
+# Формат — плоская спецификация PID 1, которую читает gen_engine.go.
+
+{
+ pid1.type = systemd;
+ pid1.bin = /lib/systemd/systemd;
+ flags.service_dir = /etc/systemd/system;
+ flags.active_dir = /etc/systemd/system/multi-user.target.wants;
+
+ service_layout.files = [
+  {
+   rel_path = "{{.Name}}.service";
+   mode = "0644";
+   template = '''[Unit]
+Description={{.Name}}
+{{.AfterUnits}}
+[Service]
+Type={{.ServiceType}}
+Restart={{.RestartPolicy}}
+{{.Environment}}ExecStart={{.Exec}}
+
+[Install]
+WantedBy=multi-user.target
+''';
+  }
+ ];
+
+ service_layout.symlinks = [
+  {
+   from = "{{.ServiceDir}}/{{.Name}}.service";
+   to = "{{.ActiveDir}}/{{.Name}}.service";
+   when = "enabled";
+  }
+ ];
+}
