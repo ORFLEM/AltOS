@@ -8,30 +8,15 @@ mkdir -p "$work/root" "$work/cache" \
   "$work/tools/aptbox-template/sources.list.d" "$work/tools/aptbox-template/vendors.list.d" "$work/tools/aptbox-template/apt.conf.d" \
   "$work/tools/apt-rpm-trust" "$work/backend" "$work/bin"
 
-# The mock root must look installed enough for the reconfigure phase: systemd
-# itself, the requested unit files and one timezone. The real systemctl is
-# replaced by a stub so the test never touches the host.
+# The mock root must look installed enough for install and finalize: one
+# timezone is no longer required because rootfs configuration is Core work.
+# The backend must never call systemctl or create /sbin/init.
 prepare_root() {
   find "$work/root" -mindepth 1 -delete
-  mkdir -p "$work/root/usr/lib/systemd/system" \
-    "$work/root/usr/share/zoneinfo/Europe" "$work/root/usr/bin" \
-    "$work/root/etc" "$work/root/var/lib/rpm"
-  : > "$work/root/usr/lib/systemd/system/sshd.service"
-  : > "$work/root/usr/lib/systemd/system/NetworkManager.service"
-  : > "$work/root/usr/share/zoneinfo/Europe/Moscow"
-  : > "$work/root/usr/bin/systemctl"
-  chmod +x "$work/root/usr/bin/systemctl"
+  mkdir -p "$work/root/etc" "$work/root/var/lib/rpm"
   printf 'PRETTY_NAME="ALT mock"\n' > "$work/root/etc/os-release"
 }
 
-cat > "$work/bin/systemctl" <<'MOCK'
-#!/bin/sh
-set -eu
-log=$(cd "$(dirname "$0")/.." && pwd)/log
-{ printf 'systemctl'; for a in "$@"; do printf ' %s' "$a"; done; printf '\n'; } >> "$log"
-[ "${MOCK_SYSTEMCTL_FAIL:-0}" = 0 ] || exit 97
-MOCK
-chmod +x "$work/bin/systemctl"
 export PATH="$work/bin:$PATH"
 prepare_root
 
@@ -94,8 +79,13 @@ w = pathlib.Path(sys.argv[1])
 r = json.loads((w/'request.json').read_text())
 assert r['arch'] == 'x86_64', r
 assert r['repository'] == 'http://ftp.altlinux.org/pub/distributions/ALTLinux/p11/branch', r
-assert r['packages'] == ['basesystem', 'interactivesystem', 'systemd', 'openssh-server', 'NetworkManager', 'tzdata', 'iproute2', 'iputils', 'sudo', 'glibc-locales'], r
-assert r['configure'] == {'hostname': 'altos', 'locale': 'ru_RU.UTF-8', 'timezone': 'Europe/Moscow'}, r
+assert r['packages'] == ['basesystem', 'interactivesystem', 'openssh-server', 'NetworkManager', 'tzdata', 'iproute2', 'iputils', 'sudo', 'glibc-locales'], r
+# Init and Configure are Core metadata: the plan selects runit and the rootfs
+# settings; the package backend only records the init name and never configures
+# the rootfs or imposes a PID 1.
+assert r['init'] == 'runit', r
+assert r['configure'] == {'hostname': 'altos', 'locale': 'ru_RU.UTF-8',
+                          'timezone': 'Europe/Moscow'}, r
 assert json.loads((w/'response.json').read_text())['ok']
 
 # The declaration is the source of truth for the seed set; the standalone
@@ -125,17 +115,13 @@ assert log == [
     f'apt-get -c {w}/cache/apt.conf update',
     f'apt-get -c {w}/cache/apt.conf install -y basesystem',
     f'apt-get -c {w}/cache/apt.conf install -y interactivesystem',
-    f'apt-get -c {w}/cache/apt.conf install -y systemd openssh-server NetworkManager tzdata iproute2 iputils sudo glibc-locales',
-    f'systemctl --root={w}/root enable sshd.service NetworkManager.service',
+    f'apt-get -c {w}/cache/apt.conf install -y openssh-server NetworkManager tzdata iproute2 iputils sudo glibc-locales',
 ], log
-assert (w/'root/etc/hostname').read_text() == 'altos\n'
-assert (w/'root/etc/locale.conf').read_text() == 'LANG=ru_RU.UTF-8\n'
-localtime = w/'root/etc/localtime'
-assert localtime.is_symlink(), localtime
-assert str(localtime.readlink()) == '/usr/share/zoneinfo/Europe/Moscow', localtime.readlink()
-assert (w/'root/etc/machine-id').read_text() == ''
-assert (w/'root/sbin/init').is_symlink(), 'sbin/init'
-print('PASS: apt-rpm request, aptbox, sources, install order and reconfigure')
+assert 'systemctl' not in (w/'log').read_text(), 'package backend must not call systemctl'
+# The package backend neither writes rootfs configuration nor imposes PID 1.
+assert not (w/'root/etc/hostname').exists()
+assert not (w/'root/sbin/init').exists(), 'package backend must not create /sbin/init'
+print('PASS: apt-rpm request, aptbox, sources, install order and init neutrality')
 PY
 
 prepare_root
@@ -233,92 +219,61 @@ print('PASS: sync only updates indexes')
 PY
 
 : > "$work/log"
-python3 - "$work" > "$work/badcfg.json" <<'PY'
+python3 - "$work" > "$work/badinit.json" <<'PY'
 import json, sys
 w = sys.argv[1]
 print(json.dumps({"protocol": "1", "operation": "install", "root": w + "/root",
                   "cache": w + "/cache", "tools": w + "/tools", "arch": "x86_64",
                   "repository": "http://ftp.altlinux.org/pub/distributions/ALTLinux/p11/branch",
-                  "packages": ["basesystem"],
-                  "configure": {"hostname": "../bad", "locale": "ru_RU.UTF-8",
-                                "timezone": "Europe/Moscow"}}))
+                  "packages": ["basesystem"], "init": "../systemd"}))
 PY
-"$work/backend/apt-rpm-adapter" < "$work/badcfg.json" > "$work/badcfg.out"
+"$work/backend/apt-rpm-adapter" < "$work/badinit.json" > "$work/badinit.out"
 python3 - "$work" <<'PY'
 import json, sys, pathlib
 w = pathlib.Path(sys.argv[1])
-r = json.loads((w/'badcfg.out').read_text())
+r = json.loads((w/'badinit.out').read_text())
 assert not r['ok'], r
-assert 'invalid hostname' in r['error'], r
-assert not (w/'log').read_text().strip(), 'commands ran for an invalid configure block'
-print('PASS: invalid configure rejected before install')
-PY
-
-: > "$work/log"
-python3 - "$work" > "$work/cfg-sync.json" <<'PY'
-import json, sys
-w = sys.argv[1]
-print(json.dumps({"protocol": "1", "operation": "sync", "root": w + "/root",
-                  "cache": w + "/cache", "tools": w + "/tools", "arch": "x86_64",
-                  "repository": "http://ftp.altlinux.org/pub/distributions/ALTLinux/p11/branch",
-                  "packages": [], "configure": {"hostname": "altos",
-                  "locale": "ru_RU.UTF-8", "timezone": "Europe/Moscow"}}))
-PY
-"$work/backend/apt-rpm-adapter" < "$work/cfg-sync.json" > "$work/cfg-sync.out"
-python3 - "$work" <<'PY'
-import json, sys, pathlib
-w = pathlib.Path(sys.argv[1])
-r = json.loads((w/'cfg-sync.out').read_text())
-assert not r['ok'], r
-assert 'configure requires install or finalize' in r['error'], r
-assert not (w/'log').read_text().strip(), 'commands ran for configure on sync'
-print('PASS: configure rejected outside install/finalize')
-PY
-
-prepare_root
-rm -f "$work/root/usr/lib/systemd/system/sshd.service"
-: > "$work/log"
-python3 - "$work" > "$work/nounit.json" <<'PY'
-import json, sys
-w = sys.argv[1]
-print(json.dumps({"protocol": "1", "operation": "install", "root": w + "/root",
-                  "cache": w + "/cache", "tools": w + "/tools", "arch": "x86_64",
-                  "repository": "http://ftp.altlinux.org/pub/distributions/ALTLinux/p11/branch",
-                  "packages": ["basesystem", "openssh-server"],
-                  "configure": {"hostname": "altos", "locale": "ru_RU.UTF-8",
-                                "timezone": "Europe/Moscow"}}))
-PY
-"$work/backend/apt-rpm-adapter" < "$work/nounit.json" > "$work/nounit.out"
-python3 - "$work" <<'PY'
-import json, sys, pathlib
-w = pathlib.Path(sys.argv[1])
-r = json.loads((w/'nounit.out').read_text())
-assert not r['ok'], r
-assert 'service unit sshd.service is not installed' in r['error'], r
-assert 'apt-get' in (w/'log').read_text(), 'packages were not installed before the check'
-print('PASS: missing service unit fails reconfigure')
+assert 'invalid init' in r['error'], r
+assert not (w/'log').read_text().strip(), 'commands ran for invalid init metadata'
+print('PASS: invalid init metadata rejected before install')
 PY
 
 prepare_root
 : > "$work/log"
-python3 - "$work" > "$work/sysfail.json" <<'PY'
+python3 - "$work" > "$work/init-ok.json" <<'PY'
 import json, sys
 w = sys.argv[1]
 print(json.dumps({"protocol": "1", "operation": "install", "root": w + "/root",
                   "cache": w + "/cache", "tools": w + "/tools", "arch": "x86_64",
                   "repository": "http://ftp.altlinux.org/pub/distributions/ALTLinux/p11/branch",
-                  "packages": ["basesystem", "openssh-server"],
-                  "configure": {"hostname": "altos", "locale": "ru_RU.UTF-8",
-                                "timezone": "Europe/Moscow"}}))
+                  "packages": ["basesystem"], "init": "runit"}))
 PY
-MOCK_SYSTEMCTL_FAIL=1 "$work/backend/apt-rpm-adapter" < "$work/sysfail.json" > "$work/sysfail.out"
+"$work/backend/apt-rpm-adapter" < "$work/init-ok.json" > "$work/init-ok.out"
 python3 - "$work" <<'PY'
 import json, sys, pathlib
 w = pathlib.Path(sys.argv[1])
-r = json.loads((w/'sysfail.out').read_text())
-assert not r['ok'], r
-assert 'systemctl enable' in r['error'], r
-print('PASS: systemctl failure fails the build')
+r = json.loads((w/'init-ok.out').read_text())
+assert r['ok'], r
+assert 'systemctl' not in (w/'log').read_text(), 'backend called systemctl'
+assert not (w/'root/sbin/init').exists(), 'backend created /sbin/init'
+print('PASS: init is metadata only; package backend stays init-neutral')
+PY
+
+# Core applies PID 1 independently of the package backend: the plan's
+# generator renders /sbin/init and service directories, nothing else.
+initroot="$work/initroot"
+mkdir -p "$initroot"
+"$work/altval" -apply-init -root "$initroot" example-etc/configuration-alt.alt > "$work/apply-init.json"
+python3 - "$work" "$initroot" <<'PY'
+import json, pathlib, sys
+w = pathlib.Path(sys.argv[1])
+root = pathlib.Path(sys.argv[2])
+r = json.loads((w/'apply-init.json').read_text())
+assert r['init'] == 'runit', r
+assert (root/'sbin/init').is_symlink(), 'Core must create /sbin/init'
+assert str((root/'sbin/init').readlink()) == '/sbin/runit', (root/'sbin/init').readlink()
+assert not (root/'etc/systemd').exists(), 'runit root must not get systemd dirs'
+print('PASS: Core applies runit PID 1 without systemd')
 PY
 
 # ============================================================
@@ -365,6 +320,7 @@ w = pathlib.Path(sys.argv[1])
 req = json.loads((w/'final-request.json').read_text())
 assert req['operation'] == 'finalize', req
 assert req['stratum'] == 'altlinux', req
+assert req['init'] == 'runit', req
 assert req['finalize'] == {'output': str(w/'out'), 'publish': str(w/'publish')}, req
 assert json.loads((w/'final-response.json').read_text())['ok']
 # Packaging must not repeat the install transaction.
@@ -376,7 +332,7 @@ desc = json.loads((w/'out/altlinux-stratum.json').read_text())
 assert desc['name'] == 'altlinux', desc
 assert desc['distro'] == 'ALT p11', desc
 assert desc['arch'] == 'x86_64', desc
-assert desc['init'] == 'systemd', desc
+assert desc['init'] == 'runit', desc
 assert desc['manager'] == 'apt-rpm', desc
 assert desc['packages'] == 1, desc
 

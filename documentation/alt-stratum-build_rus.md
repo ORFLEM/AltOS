@@ -7,19 +7,27 @@
 
 > **Статус.** Ручной bootstrap ALT-rootfs и интеграция в конвейер проверены.
 > Адаптер `apt-rpm`, toolroot, trust bundle и ALT-декларация реализованы:
-> `executor` → `staging-run` → `apt-rpm-adapter` ставит на чистый root
-> 686 пакетов без ошибок, manifest совпадает с эталонным по составу.
-> Фаза reconfigure (hostname, локаль, время, `machine-id`, включение
-> сервисов) выполняется адаптером. Manifest, описание, архив, `sha256` и
-> публикация в `/alt/stratas` вынесены в операцию backend `finalize`,
-> а `generators/systemd.gen` добавлен в `example-etc`. `finalize` проверен
-> на готовом 686-пакетном rootfs через executor: manifest 686 строк,
-> архив и `sha256` созданы, `zstd -t` и публикация прошли.
+> `executor` → `staging-run` → `apt-rpm-adapter` ставит пользовательскую базу
+> на чистый root. Пакетная страта больше не навязывает PID 1: `systemd`
+> исключён из seed-набора, адаптер не вызывает `systemctl` и не создаёт
+> `/sbin/init`. Общая настройка rootfs (hostname, локаль, время,
+> `machine-id`, SSH-ключи) перенесена в Core (executor), а PID 1 и сервисы
+> выбираются планом и рендерятся отдельной точкой входа
+> `altval -apply-init` из `*.gen`. Manifest, описание, архив, `sha256` и
+> публикация остаются в операции backend `finalize`; поле `init` в описании
+> — метаданные из плана. `finalize` проверен на готовом 686-пакетном rootfs
+> через executor: manifest 686 строк, архив и `sha256` созданы, `zstd -t`
+> и публикация прошли.
 >
 > **Проверено** на ALT Workstation 11.1 Live ISO x86_64 (2025-08-20) с
 > репозиторием `p11/branch` по состоянию на 2026-12-02. Имена пакетов и
 > версии меняются вместе со снимком ветки — сверяй их через `apt-cache`
 > на своей машине.
+>
+> **Ограничение.** Цифры прогона в разделах 1 и 9 относятся к прежнему
+> seed-набору, в котором `systemd` устанавливался явно. Новый
+> init-нейтральный набор проверен unit- и mock-интеграционными тестами;
+> повторный реальный прогон на ALT с новым manifest — отдельная проверка.
 
 ---
 
@@ -30,9 +38,9 @@
 | Дистрибутив | ALT p11 (`p11/branch`, `os-release` — 11.5) |
 | Архитектура | `x86_64` (+ `noarch`) |
 | libc | glibc 2.38 |
-| init | systemd 258.9 |
+| init | systemd 258.9 (в историческом прогоне; текущий seed PID 1 не задаёт) |
 | Пакетный менеджер | `apt-rpm` (rpm 4.13) |
-| Пакетов в rootfs | 686 |
+| Пакетов в rootfs | 686 (исторический прогон) |
 | Размер rootfs | 556 МиБ |
 | Архив | `alt-stratum.tar.zst`, 96 945 542 байта (92,5 МиБ) |
 | sha256 | `9a621522d45dcb97aa2debe721e15b561671ea4984030a41ca65128e73f06280` |
@@ -62,16 +70,21 @@ executor → staging-run → apt-rpm-adapter → apt-rpm
 |---|---|
 | Декларация | `alt-pm/example-etc/configuration-alt.alt` |
 | Операция | `install` |
-| Пакетов установлено | 686 |
+| Пакетов установлено | 686 (исторический прогон) |
 | Ошибок распаковки и скриптлетов | 0 |
 | Манифест | совпадает с эталонным по именам; отличается только версия `libpcsclite` (обновилась на зеркале) |
 | Проверка `chroot` | `/bin/sh` запускается, `/etc/os-release` создан |
-| Reconfigure | `hostname`, `locale.conf`, `localtime`, пустой `machine-id`; включены `sshd` и `NetworkManager` |
+| Настройка Core | `hostname`, `locale.conf`, `localtime`, пустой `machine-id`; SSH host-ключи удалены |
+| PID 1 и сервисы | выбираются планом отдельно от пакетов: `altval -apply-init` рендерит `*.gen` в rootfs (проверено unit/mock-тестами) |
 | Сверка с ручным rootfs | конфигурационных пробелов нет; остались пакетные и runtime-файлы |
 
-Шаги 8 (настройка системы и сервисы) адаптер теперь выполняет сам из блока
-`configure` (раздел 12.10). Шаги 9–11 (проверки, manifest, архив и
-публикация) вынесены в отдельную операцию backend `finalize` (раздел 12.11).
+Настройку rootfs выполняет Core (executor), а не пакетный адаптер: запрос
+несёт блок `configure`, но executor вырезает его перед вызовом backend.
+PID 1 и сервисы — отдельная операция `altval -apply-init` (раздел 12.10).
+Шаги 9–11 (проверки, manifest, архив и публикация) вынесены в отдельную
+операцию backend `finalize` (раздел 12.11). Цифры 686 пакетов и состав
+`chroot`-проверки относятся к прежнему прогону с явным `systemd`; после
+исключения main-пакета manifest нужно пересобрать и сверить заново.
 
 ---
 
@@ -114,12 +127,13 @@ VM ALT p11 (Live или установленный)
   ├─ ключи ALT → rpmdb цели             (427 ключей)
   ├─ /tmp/.private/root                 (для триггера alt-os-release)
   ├─ seed: basesystem → interactivesystem
-  ├─ база: systemd, sshd, NetworkManager
+  ├─ база: sshd, NetworkManager, утилиты (без навязанного PID 1)
   ├─ настройка: locale, hostname, tz, machine-id
   ├─ проверки: rpm -Va, симлинки, setuid, утечки, chroot
   └─ упаковка: tar.zst + manifest + sha256
         │
-        └─ AltOS: backend apt-rpm → staging-run → rootfs
+        ├─ AltOS: backend apt-rpm → staging-run → rootfs
+        └─ AltOS Core: configure в executor, PID 1 и сервисы из *.gen
 ```
 
 ---
@@ -238,7 +252,8 @@ systemd-255.22-alt1.x86_64
 
 Версии хоста и цели не совпадают — это нормально: хост остаётся на версиях
 Live-снимка, цель получает актуальное состояние `p11/branch`
-(в проверенном прогоне — systemd 258.9, rpm 4.13.0.1-alt45).
+(в проверенном прогоне — systemd 258.9, rpm 4.13.0.1-alt45). `systemd` в
+списке относится к хосту VM и не задаёт PID 1 страты.
 
 `x86_64-i586` в сборке не нужен: для страты достаточно `x86_64` + `noarch`.
 
@@ -282,8 +297,8 @@ for spec in "null 1 3" "zero 1 5" "full 1 7" "random 1 8" "urandom 1 9" "tty 5 0
 done
 ```
 
-На реальной системе их создаёт systemd/udev. В архив эти узлы не попадают
-(см. раздел 10).
+На реальной системе их создаёт init/udev при старте. В архив эти узлы не
+попадают (см. раздел 10).
 
 ### 6.4 Инициализация rpmdb
 
@@ -400,7 +415,7 @@ install -d -m 0700 -o root -g root "$ROOT/tmp/.private/root"
 ```
 
 В архив `/tmp` не попадает, поэтому в собранном образе этих каталогов нет —
-их создаёт systemd при старте.
+их создаёт init или менеджер сервисов при старте.
 
 ---
 
@@ -491,23 +506,32 @@ apt-cache -c "$CONF" search '^kernel-image-'
 apt-cache -c "$CONF" search openssh
 ```
 
-### 8.1 systemd и база
+### 8.1 База без навязанного init
 
 ```bash
-apt-get -c "$CONF" install -y systemd openssh-server NetworkManager \
+apt-get -c "$CONF" install -y openssh-server NetworkManager \
   tzdata iproute2 iputils
 
 apt-get -c "$CONF" install -y sudo glibc-locales
 ```
 
-Проверенный результат: 151 пакет на первом шаге, 2 на втором; итого 686.
+`systemd` в этот набор **не входит**: страта даёт userspace и пакетную базу,
+а PID 1 выбирает AltOS Core. Пакетам ALT нужны библиотеки
+`libsystemd.so.0` и `libudev.so.1` (пакеты `libsystemd`, `libudev1`) и
+SysV-инфраструктура `/etc/rc.d/init.d`, `service`, `chkconfig`, но не
+`systemd` как PID 1. Классификация зависимостей — в разделе 13.1.
 
-`systemd-sysvinit` в p11 нет — `systemctl enable` работает и без него.
-Проверь `/sbin/init` и при необходимости создай симлинк:
+Если конкретному пакету действительно нужна утилита systemd без PID 1
+(например `systemd-tmpfiles`), ставь `systemd-utils-standalone` точечно.
+Main-пакет `systemd` нужен только когда план сознательно выбирает systemd
+и его генератор — тогда `/sbin/init` и сервисы рендерит Core, а не адаптер.
 
-```bash
-ls -l "$ROOT/sbin/init" || ln -sf /usr/lib/systemd/systemd "$ROOT/sbin/init"
-```
+В проверенном прогоне с явным `systemd` было 151 пакет на первом шаге и 2 на
+втором; после исключения main-пакета набор меняется. Ориентир — manifest и
+`rpm -qa`, а не зафиксированное число.
+
+`/sbin/init` в пакетной страте не создаётся. Это ожидаемо: точку входа
+ставит `altval -apply-init` из `pid1.link` генератора (раздел 8.7).
 
 ### 8.2 Ядро
 
@@ -573,15 +597,29 @@ EOF
 chroot "$ROOT" mkinitrd --help   # сверь синтаксис, затем сгенерируй
 ```
 
-### 8.7 Включение сервисов
+### 8.7 PID 1 и сервисы
+
+Пакетный слой сервисы не включает. Для страты это делает Core отдельной
+командой поверх готового rootfs:
 
 ```bash
-chroot "$ROOT" /usr/bin/systemctl enable sshd.service NetworkManager.service
-ls -l "$ROOT/etc/systemd/system/multi-user.target.wants/"
+alt-pm/validator/altval -apply-init -root "$ROOT" \
+  alt-pm/example-etc/configuration-alt.alt
 ```
 
-Проверенный результат: в `multi-user.target.wants` появились
-`sshd.service` и `NetworkManager.service`.
+Команда читает `boot.pid1.generator` из плана, рендерит файлы сервисов и
+симлинки активации и, если в спецификации задан `pid1.link`, создаёт
+`/sbin/init`. Пример runit-спецификации —
+`alt-pm/example-etc/runit.gen` (раздел 12.5).
+
+Ручной `systemctl enable` для страты не используется: он исполняет код
+цели и привязывает userspace к systemd. Если собираешь самостоятельную
+загружаемую систему, init выбирается так же — через план и генератор.
+Отсутствие `/sbin/init` в только что установленном пакетном rootfs —
+норма, а не ошибка. Генератор не устанавливает сам init: бинарник
+`runit`/`systemd` должен быть в rootfs (пакет или базовый слой). Иначе
+`pid1.link` останется висячим — это осознанное ограничение разделения
+слоёв, а не ошибка рендера.
 
 ---
 
@@ -719,7 +757,7 @@ mount --bind /proc "$ROOT/proc"
 mount --bind /sys  "$ROOT/sys"
 
 chroot "$ROOT" /bin/sh -c '
-  rpm -q basesystem systemd openssh-server NetworkManager
+  rpm -q basesystem openssh-server NetworkManager libsystemd libudev1
   /usr/bin/ldd --version | head -1
   locale -a | grep -i ru_RU | head -3
 '
@@ -728,9 +766,11 @@ umount -R "$ROOT/dev" "$ROOT/proc" "$ROOT/sys"
 findmnt -R "$ROOT"
 ```
 
-Проверенный результат: `rpm -q` отвечает на все четыре пакета, glibc 2.38,
-локаль `ru_RU.utf8` есть. После `umount` под `/mnt/altos` не остаётся
-ничего, кроме самого раздела.
+Проверенный результат: `rpm -q` отвечает на все перечисленные пакеты,
+glibc 2.38, локаль `ru_RU.utf8` есть. После `umount` под `/mnt/altos` не
+остаётся ничего, кроме самого раздела. `systemd` как PID 1 в этом списке
+намеренно отсутствует; библиотечные `libsystemd`/`libudev1` проверяются
+отдельно.
 
 Не забывай снимать монтирования: `du` по rootfs с примонтированным `/proc`
 падает и завышает размер.
@@ -767,7 +807,8 @@ zstd -t "$OUT/alt-stratum.tar.zst"
 9a621522d45dcb97aa2debe721e15b561671ea4984030a41ca65128e73f06280
 ```
 
-`alt-stratum.json` — краткая карточка образа:
+`alt-stratum.json` — краткая карточка образа. Поле `init` появляется только
+когда Core применил PID 1; пакетный скрипт по умолчанию его не пишет:
 
 ```json
 {
@@ -775,11 +816,15 @@ zstd -t "$OUT/alt-stratum.tar.zst"
   "distro": "ALT p11",
   "arch": "x86_64",
   "libc": "glibc",
-  "init": "systemd",
+  "init": "runit",
   "manager": "apt-rpm",
   "packages": 686
 }
 ```
+
+`init` — метаданные выбора плана, а не факт установки пакета `systemd`.
+Число 686 в примере относится к прежнему прогону; в новой сборке бери
+фактический счётчик `rpm --root "$ROOT" -qa | wc -l`.
 
 Проверка содержимого без распаковки:
 
@@ -857,7 +902,10 @@ qemu-system-x86_64 -enable-kvm -m 4096 -smp 2 \
 - ключи берутся из trust bundle `tools/apt-rpm-trust/` (`keys.asc` +
   `SHA256SUMS`), адаптер проверяет хеш и импортирует их в rpmdb цели;
 - установка идёт фазами: `basesystem` → `interactivesystem` → остальное;
-- после установки проверяется наличие `/etc/os-release`.
+- после установки проверяется наличие `/etc/os-release`;
+- адаптер init-нейтрален: не вызывает `systemctl`, не создаёт `/sbin/init`
+  и не настраивает rootfs. `init` в запросе — только метаданные для описания
+  страты; `configure` до backend не доходит, его применяет Core.
 
 Инструменты не читаются из хостовой системы. `tools/apt-rpm/bin/{apt-get,rpm}`,
 `tools/apt-rpm/lib64/apt/methods/*`, `tools/apt-rpm/lib/rpm/*` — плоский
@@ -922,7 +970,7 @@ apt-rpm:
 ```
 {
  imports = [./hardware-conf.alt, ./stratas.alt];
- system.packages = with apt-rpm: [basesystem, interactivesystem, systemd,
+ system.packages = with apt-rpm: [basesystem, interactivesystem,
    openssh-server, NetworkManager, tzdata, iproute2, iputils, sudo,
    glibc-locales];
  general.hostname = lib.mk.force: 'altos';
@@ -932,33 +980,73 @@ apt-rpm:
 `system.packages` — тот же набор, что в `BASE_PACKAGES` скрипта из раздела 15,
 поэтому manifest совпадает с ручной сборкой. Совпадение списков проверяет
 `alt-pm/tests/mock-integration-apt-rpm.sh`: декларация считается источником
-истины, а скрипт не может незаметно разойтись с ней.
+истины, а скрипт не может незаметно разойтись с ней. `systemd` в наборе нет:
+страта даёт userspace, а PID 1 выбирается отдельно.
 
-Чтобы перейти на systemd, замените блок `boot.pid1` в
-`alt-pm/example-etc/hardware-conf.alt` на:
+PID 1 задаётся в `alt-pm/example-etc/hardware-conf.alt`:
 
 ```
 {
  target { arch = x86_64; abi { os = linux; libc = gnu; }; };
- boot.pid1 {
-  type = systemd;
-  bin = /lib/systemd/systemd;
-  generator = ./generators/systemd.gen;
- };
+ boot.pid1 { type = runit; generator = ./runit.gen; };
  general.hostname = lib.mk.default: 'localhost';
  general.locale = lib.mk.default: 'ru_RU.UTF-8';
  general.timezone = lib.mk.default: 'Europe/Moscow';
 }
 ```
 
-Эти три поля резолвер переносит в `configure` запроса, а адаптер применяет их
-после установки (раздел 12.10). `general.hostname` в `configuration-alt.alt`
-перекрывает значение по умолчанию через `lib.mk.force`.
+- `boot.pid1.type` — имя init (`runit`, `systemd`, ...); резолвер кладёт его
+  в `BuildPlan.Pid1.Type` и в поле `init` запроса как метаданные.
+- `boot.pid1.generator` — файл плоской спецификации, из которого Core
+  рендерит сервисы и точку входа.
+- `boot.pid1.serviceDir` и `boot.pid1.activeDir` необязательны и перекрывают
+  каталоги из спецификации.
 
-Для `systemd` нужен `generators/systemd.gen`. Он лежит в
-`alt-pm/example-etc/generators/systemd.gen`: тип `systemd` поддержан
-`gen_engine.go`, а файл задаёт unit, wants-симлинк и переменные
-`ServiceType`, `RestartPolicy`, `AfterUnits`, `Environment`.
+Спецификация `runit.gen` (формат читает `gen_engine.go`):
+
+```
+{
+ pid1.type = runit;
+ pid1.bin = /sbin/runit;
+ pid1.link = /sbin/init;
+ flags.service_dir = /etc/sv;
+ flags.active_dir = /etc/runit/runsvdir/default;
+ flags.log_dir = /var/log/runit;
+
+ service_layout.files = [
+  { rel_path = "run"; mode = "0755"; template = '''#!/bin/sh
+exec 2>&1
+{{.EnvExports}}{{.AfterChecks}}{{.OnceGuard}}exec {{.Exec}}
+'''; }
+  { rel_path = "log/run"; mode = "0755"; when = "has_log"; template = '''#!/bin/sh
+mkdir -p {{.LogDir}}/{{.Name}}
+exec chpst -u _logd svlogd -tt {{.LogDir}}/{{.Name}}
+'''; }
+ ];
+
+ service_layout.symlinks = [
+  { from = "{{.ServiceDir}}/{{.Name}}"; to = "{{.ActiveDir}}/{{.Name}}"; when = "enabled"; }
+ ];
+}
+```
+
+`pid1.type` в спецификации должен совпадать с планом: подменить init файлом
+генератора нельзя, при расхождении — ошибка. `pid1.bin` и `pid1.link`
+обязаны быть абсолютными. `pid1.link` необязателен: без него Core не создаёт
+`/sbin/init` и не навязывает точку входа. Сам бинарник init генератор не
+устанавливает — он должен прийти из пакетов страты или базового слоя.
+
+`general.hostname`, `general.locale` и `general.timezone` резолвер переносит
+в `configure` запроса. Применяет их Core (executor) после успешной установки
+(раздел 12.10), а не пакетный адаптер. `general.hostname` в
+`configuration-alt.alt` перекрывает значение по умолчанию через
+`lib.mk.force`.
+
+Для `systemd` есть `alt-pm/example-etc/generators/systemd.gen`: он задаёт
+unit, wants-симлинк и переменные `ServiceType`, `RestartPolicy`,
+`AfterUnits`, `Environment`. Это заготовка: полный запуск systemd как PID 1
+в этом дереве не проверялся, поэтому не считай systemd проверенной
+поддержкой. Матрица — в разделе 13.2.
 
 ### 12.6 Политика executor
 
@@ -974,9 +1062,10 @@ apt-rpm:
     "tools": "/opt/altos-executor/tools",
     "arch": "x86_64",
     "repository": "http://ftp.altlinux.org/pub/distributions/ALTLinux/p11/branch",
-    "packages": ["basesystem", "interactivesystem", "systemd", "openssh-server",
+    "packages": ["basesystem", "interactivesystem", "openssh-server",
                  "NetworkManager", "tzdata", "iproute2", "iputils", "sudo",
                  "glibc-locales"],
+    "init": "runit",
     "configure": {
       "hostname": "altos",
       "locale": "ru_RU.UTF-8",
@@ -989,10 +1078,15 @@ apt-rpm:
 ```
 
 Executor сверяет запрос с политикой **по полям**: `protocol`, `operation`,
-`root`, `cache`, `tools`, `arch`, `repository`, `stratum`, `configure` и
-`finalize` должны совпасть точно, а `packages` — быть подмножеством
-allowlist. Запрос генерирует `altval`; `configure` он берёт из
-`general.hostname`, `general.locale` и `general.timezone`.
+`root`, `cache`, `tools`, `arch`, `repository`, `stratum`, `init`,
+`configure` и `finalize` должны совпасть точно, а `packages` — быть
+подмножеством allowlist. Запрос генерирует `altval`; `configure` он берёт из
+`general.hostname`, `general.locale` и `general.timezone`, а `init` — из
+`boot.pid1.type`.
+
+`configure` — часть контракта Core: executor применяет настройку rootfs сам
+и вырезает блок перед вызовом пакетного backend. `init` — метаданные:
+backend получает имя только для описания страты и не устанавливает PID 1.
 
 Политика разрешает ровно одну операцию. Для установки это `install`, для
 упаковки уже готового rootfs — `finalize` (отдельный policy-файл или
@@ -1021,7 +1115,21 @@ sudo install -m 0644 policy.json /etc/altos-executor/policy.json
 sudo /opt/altos-executor/alt-executor < request.json
 ```
 
-Успех — `{"protocol":"1","ok":true}` и 686 пакетов в целевом root.
+Успех — `{"protocol":"1","ok":true}` и установленный userspace в целевом
+root. Executor после успешной установки применяет `configure` (hostname,
+локаль, время, `machine-id`, SSH-ключи).
+
+PID 1 и сервисы накладываются поверх готового rootfs отдельной командой:
+
+```bash
+./alt-pm/validator/altval -apply-init -root /mnt/altos-stage/root \
+  alt-pm/example-etc/configuration-alt.alt
+```
+
+Команда печатает `{"root": ..., "init": "runit", "services": N}`. Она не
+устанавливает пакеты и не вызывает backend: только читает генератор плана и
+пишет файлы сервисов, симлинки и (если задан `pid1.link`) `/sbin/init`.
+Повторный запуск идемпотентен.
 
 Упаковка готового rootfs выполняется отдельной операцией `finalize`:
 
@@ -1074,43 +1182,45 @@ SSL_CA_CERT_PATH=/etc/ssl/certs
 хосте executor или правка списка путей в `executor/main.go`. Это известное
 ограничение, а не ошибка ALT-страты.
 
-### 12.10 Фаза reconfigure
+### 12.10 Настройка rootfs и PID 1
 
-После успешной установки адаптер доводит rootfs до состояния страты. Фаза
-идемпотентна и выполняется внутри той же операции `install` — отдельной
-операцией её не сделать, потому что `staging-run` отвергает уже заполненный
-root (раздел 12.8).
+Настройка разделена на две независимые части:
 
-Что делает адаптер:
+1. **Конфигурация rootfs** (Core, внутри `install`). После успешной
+   установки executor сам пишет `/etc/hostname`, `/etc/locale.conf`,
+   ставит `/etc/localtime`, обнуляет `/etc/machine-id`, удаляет
+   `/var/lib/dbus/machine-id` и host-ключи sshd. Пакетный backend блок
+   `configure` не получает: executor вырезает его перед вызовом адаптера.
+2. **PID 1 и сервисы** (Core, отдельная команда `altval -apply-init`).
+   Core читает `boot.pid1.generator`, рендерит файлы сервисов и симлинки
+   активации, а при наличии `pid1.link` создаёт `/sbin/init`. Пакеты и init
+   не связаны: root мог быть собран любым пакетным бэкендом.
 
-- пишет `/etc/hostname` и `/etc/locale.conf` из `configure`;
-- ставит `/etc/localtime` ссылкой на `/usr/share/zoneinfo/<timezone>`;
-- обнуляет `/etc/machine-id` и удаляет `/var/lib/dbus/machine-id`, чтобы
-  каждый клон генерировал свой id;
-- удаляет host-ключи sshd — они создаются при первом старте;
-- проверяет `/sbin/init` и, если его нет, ставит ссылку на systemd;
-- включает сервисы, производные от пакетов: `openssh-server` → `sshd.service`,
-  `NetworkManager` → `NetworkManager.service`. Используется
-  `systemctl --root=<root>`, то есть код цели не исполняется.
+Почему `-apply-init` не входит в `install`: `staging-run` требует пустой
+root и отвергает уже заполненный (раздел 12.8), а init — не пакетная
+транзакция. Команда идемпотентна и запускается поверх готового rootfs
+столько раз, сколько нужно.
 
-Пустые поля `configure` отвергаются, а не заменяются дефолтами: дефолты живут
-в резолвере (`altos`, `ru_RU.UTF-8`, `Europe/Moscow`). Неизвестная зона или
-отсутствующий unit — ошибка сборки, а не тихий пропуск.
+Пустые поля `configure` отвергаются, а не заменяются дефолтами: дефолты
+живут в резолвере (`localhost`, `ru_RU.UTF-8`, `Europe/Moscow`). Неизвестная
+зона или отсутствующий каталог генератора — ошибка сборки, а не тихий
+пропуск. Расхождение `pid1.type` в плане и спецификации — тоже ошибка.
 
-Reconfigure остаётся частью `install`: отдельной операцией его не сделать,
-потому что `staging-run` отвергает уже заполненный root. Упаковка вынесена
-в `finalize` и работает поверх готового rootfs (раздел 12.11).
+Упаковка вынесена в `finalize` и работает поверх готового rootfs
+(раздел 12.11).
 
 ### 12.11 Публикация (операция `finalize`)
 
 Операция `finalize` заменяет шаги 9–11 скрипта раздела 15 и не выполняет
 установку повторно. Запрос содержит те же `root`, `cache`, `tools`,
-`repository`, `arch` и `configure`, плюс:
+`repository`, `arch`, `init` и `configure` (последний только для точного
+совпадения с политикой; finalize его не применяет), плюс:
 
 | Поле | Значение |
 |---|---|
 | `operation` | `finalize` |
 | `stratum` | имя страты, по умолчанию из плана (`altlinux`) |
+| `init` | метаданные выбранного PID 1; попадают в описание страты |
 | `finalize.output` | каталог для manifest, описания, архива и `sha256` |
 | `finalize.publish` | каталог публикации (по умолчанию `<stratasDir>/<stratum>`) |
 
@@ -1142,6 +1252,7 @@ Reconfigure остаётся частью `install`: отдельной опер
 | `sync` | пустой disposable root | через `staging-run` | как `install`: только новый чистый каталог |
 | `inspect` | уже установленный rootfs | напрямую executor → backend | можно повторять; читает rpmdb (`rpm --root -qa`) |
 | `finalize` | уже установленный rootfs (`/etc/os-release`, `var/lib/rpm`) | напрямую executor → backend | можно повторять по готовому rootfs; публикация атомарная |
+| `-apply-init` | готовый rootfs | `altval` без backend | можно повторять; файлы и симлинки перезаписываются |
 
 Практический смысл:
 
@@ -1149,8 +1260,8 @@ Reconfigure остаётся частью `install`: отдельной опер
   безопасно «доделать» поверх: нужен новый чистый root и новый запуск `install`;
 - кеш (`cache`) можно сохранить — он находится вне rootfs и используется
   повторно;
-- после успешного `install` можно отдельно запускать `inspect` и `finalize`
-  на том же rootfs;
+- после успешного `install` можно отдельно запускать `inspect`, `finalize` и
+  `altval -apply-init` на том же rootfs;
 - `build-alt-stratum.sh` ведёт себя так же: непустой root отвергается,
   обход только явный (`ALLOW_NONEMPTY=1`).
 
@@ -1170,8 +1281,11 @@ Reconfigure остаётся частью `install`: отдельной опер
 | `file ... conflicts` | root не пустой | новый чистый каталог |
 | `NOKEY` / `signature ... BAD` | ключи не импортированы | `rpmkeys --root ... --import`, сверить p11 |
 | `Release file expired` | неверное время/зеркало | проверить `date`, выбрать живое зеркало |
-| зависимости тянут Sisyphus | смешаны ветки | оставить только p11 |
-| `systemd-sysvinit: (none)` | в p11 его нет | не нужен, `systemctl enable` работает |
+| `зависимости тянут Sisyphus` | смешаны ветки | оставить только p11 |
+| `systemctl: not found` | пакетная страта init-нейтральна | это норма: PID 1 выбирает Core через `-apply-init` |
+| `/sbin/init` отсутствует | init не входит в пакетный слой | задать `pid1.link` в генераторе или оставить выбор за Core |
+| `systemd` не установлен, но нужен `systemd-tmpfiles` | main-пакет не обязателен | поставить `systemd-utils-standalone` точечно |
+| `pid1.type` не совпадает | план и спецификация расходятся | привести `*.gen` в соответствие с `boot.pid1.type` |
 | пустой `/etc/ssh` | ALT держит конфиг в `/etc/openssh` | это норма |
 | `W: multiple versions of "gpg-pubkey"` | дубликаты ключей | `RPM::Allow-Duplicated` |
 | `unsafe staging entry` | в root остались симлинки | очистить root до запуска |
@@ -1190,6 +1304,48 @@ Reconfigure остаётся частью `install`: отдельной опер
 - **`basesystem-sisyphus-alt25` — не Sisyphus.** Историческое имя версии
   пакета; ветка видна по `RELEASE_TYPE="stable"` и репозиторию.
 
+### 13.1 Классификация зависимостей RPM
+
+Слово «systemd» в зависимостях не означает, что пакету нужен PID 1. Для ALT
+p11 зависимости делятся на три класса:
+
+| Класс | Примеры | Что это | Нужен ли PID 1 |
+|---|---|---|---|
+| Библиотеки | `libsystemd.so.0`, `libudev.so.1` (пакеты `libsystemd`, `libudev1`) | ABI для journal, sd_notify, udev | нет |
+| Утилиты и интерфейсы | `systemd-tmpfiles`, `systemd-sysctl`, `systemd-sysusers` (пакет `systemd-utils-standalone`), SysV `/etc/rc.d/init.d`, `service`, `chkconfig` | вспомогательные команды и совместимость | нет |
+| Runtime systemd | `/sbin/init`, main-пакет `systemd`, `systemctl` для активации | PID 1 и управление сервисами | да, только если выбран systemd |
+
+Практические правила:
+
+- не удаляй `libsystemd`/`libudev1` «потому что systemd»: от них зависят
+  `dbus`, `NetworkManager`, `openssh-server`, `polkit`, `sudo`, `audit`,
+  `rsyslog`;
+- не ставь main-пакет `systemd` только ради библиотек: для PID 1 он нужен
+  лишь выбранному systemd-плану;
+- `systemd-utils-standalone` — точечная зависимость, если конкретный пакет
+  требует утилиту, но не PID 1;
+- SysV-скрипты ALT (`/etc/rc.d/init.d`, `chkconfig`) — слой совместимости
+  пакетов, а не выбранный init. Их наличие не делает страту systemd-ной;
+- `basesystem` — виртуальный provides от `basesystem-sisyphus-alt25.noarch.rpm`;
+  его зависимости PID 1 не тянут.
+
+Ограничения по пакетам, а не по страте целиком: если пакету действительно
+нужен systemd как PID 1 (юнит с `Requires=systemd` и runtime-активацией),
+это фиксируется отдельно; страта в целом остаётся init-нейтральной.
+
+### 13.2 Матрица совместимости init
+
+| Страта | init | Что проверено | Статус |
+|---|---|---|---|
+| ALT p11 x86_64/glibc | runit | пакетная установка без systemd, `-apply-init` рендерит `run`, `log/run`, активацию и `/sbin/init`; mock-интеграция проходит. Бинарник runit в seed не входит | рабочий пример рендера |
+| ALT p11 x86_64/glibc | systemd | `generators/systemd.gen` формирует unit и wants-симлинк; полный запуск systemd как PID 1 не проверялся | заготовка, не заявлять поддержку |
+| Void x86_64/glibc | runit | реальная сборка и запуск страты Void | проверено отдельно |
+| другие init | — | генератора и проверки нет | не поддерживается |
+
+«Рабочий пример» означает, что механизм сборки и рендера проверен, а не что
+образ уже загружен как полноценная ОС. Загрузка, ядро и initramfs — задача
+базового слоя.
+
 ---
 
 ## 14. Чек-лист
@@ -1203,14 +1359,18 @@ Reconfigure остаётся частью `install`: отдельной опер
 - [ ] Ключи экспортированы в armored и импортированы (427).
 - [ ] `/tmp/.private/root` создан (0711/0700).
 - [ ] `basesystem` и `interactivesystem` установлены.
-- [ ] `systemd`, `sshd`, `NetworkManager`, `sudo`, локали установлены.
-- [ ] `/sbin/init` указывает на `systemd`.
+- [ ] `sshd`, `NetworkManager`, `sudo`, локали и `libsystemd`/`libudev1`
+      установлены; main-пакет `systemd` не требуется.
+- [ ] Пакетная страта не содержит `/sbin/init` и не вызывает `systemctl`.
 - [ ] `machine-id` пуст, host-ключей и `authorized_keys` нет.
-- [ ] `rpm -Va` разобран (932 строки, 1 отсутствующий генерируемый файл).
+- [ ] `rpm -Va` разобран (в прежнем прогоне 932 строки; сверяй с новым seed).
 - [ ] Абсолютные симлинки разрешаются внутри root.
 - [ ] setuid/setgid совпадает со штатным набором ALT.
 - [ ] `chroot` работает, монтирования сняты.
-- [ ] `manifest`, `tar.zst`, `sha256` созданы и проверены.
+- [ ] `altval -apply-init` создал сервисы и, если задан `pid1.link`,
+      `/sbin/init`; тип совпадает с `boot.pid1.type`.
+- [ ] `manifest`, `tar.zst`, `sha256` созданы и проверены; поле `init`
+      в описании совпадает с планом.
 
 ---
 
@@ -1233,11 +1393,12 @@ alt-pm/scripts/build-alt-stratum.sh
 4. экспортирует ключи в armored-вид и импортирует их;
 5. создаёт `/tmp/.private/root`;
 6. ставит `basesystem`, затем `interactivesystem`, затем базовый набор;
-7. настраивает локаль, hostname, время, пустой `machine-id`, `/sbin/init`;
-8. включает `sshd.service` и `NetworkManager.service`;
-9. проверяет `rpm -Va`, симлинки, setuid/setgid, утечки хостовых путей;
-10. пишет manifest и `alt-stratum.json`;
-11. пакует `tar.zst` и считает sha256.
+7. настраивает локаль, hostname, время и пустой `machine-id`; PID 1 не
+   ставит и сервисы не включает — это работа Core;
+8. проверяет `rpm -Va`, симлинки, setuid/setgid, утечки хостовых путей;
+9. пишет manifest и `alt-stratum.json` (поле `init` — только если задан
+   `INIT`);
+10. пакует `tar.zst` и считает sha256.
 
 Переменные (все с дефолтами):
 
@@ -1256,6 +1417,7 @@ alt-pm/scripts/build-alt-stratum.sh
 | `STRATUM_HOSTNAME` | `altlinux` | `/etc/hostname` |
 | `LOCALE` | `ru_RU.UTF-8` | локаль |
 | `TIMEZONE` | `Europe/Moscow` | часовой пояс |
+| `INIT` | пусто | тип PID 1 для описания; пусто — поле не пишется |
 | `ALLOW_NONEMPTY` | `0` | разрешить непустой root |
 | `PACK_STRATUM` | `1` | упаковывать архив |
 | `ZSTD_LEVEL` | `19` | уровень сжатия |
@@ -1271,8 +1433,10 @@ sudo env WORK_DIR=/mnt/altos OUT_DIR=/mnt/altos/out \
 ```
 
 Повторный запуск на уже заполненном root скрипт отвергает
-(`ALLOW_NONEMPTY=1` отключает проверку). На чистом root прогон даёт
-686 пакетов и тот же manifest, что в разделе 1.
+(`ALLOW_NONEMPTY=1` отключает проверку). В прежнем прогоне с явным `systemd`
+чистый root давал 686 пакетов; после исключения main-пакета manifest нужно
+собрать и сверить заново. Скрипт не создаёт `/sbin/init` и не вызывает
+`systemctl`.
 
 ---
 
@@ -1282,9 +1446,14 @@ Seed-набор зафиксирован: `configuration-alt.alt` — источ
 совпадение `system.packages` с `BASE_PACKAGES` скрипта из раздела 15
 проверяет `alt-pm/tests/mock-integration-apt-rpm.sh`.
 
+Следующая проверка — реальный прогон на ALT p11 с новым init-нейтральным
+seed-набором: пересобрать manifest, убедиться, что `systemd` как PID 1 не
+установлен, применить `-apply-init` с runit и зафиксировать результат.
+Systemd-генератор остаётся заготовкой до отдельного прогона с загрузкой.
+
 Повторный запуск описан в разделе 12.12: `install`/`sync` требуют новый
-чистый disposable root, а `inspect`/`finalize` работают поверх уже готового
-rootfs.
+чистый disposable root, а `inspect`/`finalize`/`-apply-init` работают поверх
+уже готового rootfs.
 
 Проверено дополнительно: `inspect` и `sync` прошли через executor в ALT VM.
 `inspect` выполнился поверх готового rootfs и вернул 686 записей `rpm -qa`

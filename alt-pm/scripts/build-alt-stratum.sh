@@ -3,7 +3,7 @@ set -euo pipefail
 
 # ============================================================
 # AltOS — ALT p11 stratum bootstrap & packager
-# Target: x86_64 / glibc / systemd
+# Target: x86_64 / glibc; PID 1 выбирает AltOS Core, а не пакеты
 #
 # Run inside ALT p11 (Live ISO or installed system) as root.
 # Verified on ALT Workstation 11.1 Live ISO x86_64 (2025-08-20).
@@ -31,8 +31,10 @@ INTERACTIVE_PACKAGES=(interactivesystem)
 # Seed set. Keep in sync with system.packages in
 # alt-pm/example-etc/configuration-alt.alt: the mock integration test compares
 # both lists, so the standalone script and the declaration cannot drift apart.
+# The userspace stratum deliberately does not install systemd: ALT packages
+# depend on libsystemd/libudev and SysV service helpers, not on PID 1. The init
+# system and /sbin/init are supplied later by AltOS Core.
 BASE_PACKAGES=(
-    systemd
     openssh-server
     NetworkManager
     tzdata
@@ -50,12 +52,9 @@ STRATUM_HOSTNAME="${STRATUM_HOSTNAME:-altlinux}"
 LOCALE="${LOCALE:-ru_RU.UTF-8}"
 TIMEZONE="${TIMEZONE:-Europe/Moscow}"
 KEYRING="${KEYRING:-/usr/lib/alt-gpgkeys/pubring.gpg}"
-SYSTEMD_BIN="${SYSTEMD_BIN:-/usr/lib/systemd/systemd}"
-
-SERVICES=(
-    sshd.service
-    NetworkManager.service
-)
+# Optional: the PID 1 type recorded in the description. Empty means the field
+# is omitted; Core decides which init the finished rootfs receives.
+INIT="${INIT:-}"
 
 # ============================================================
 # 0. Guards
@@ -66,7 +65,7 @@ if [[ "${EUID}" -ne 0 ]]; then
     exit 1
 fi
 
-REQUIRED_HOST_TOOLS=(rpm rpmkeys gpg apt-get tar zstd sha256sum mknod chroot)
+REQUIRED_HOST_TOOLS=(rpm rpmkeys gpg apt-get tar zstd sha256sum mknod)
 MISSING_HOST_TOOLS=()
 for tool in "${REQUIRED_HOST_TOOLS[@]}"; do
     command -v "${tool}" >/dev/null 2>&1 || MISSING_HOST_TOOLS+=("${tool}")
@@ -214,11 +213,9 @@ rm -f "${ROOTFS_DIR}/var/lib/dbus/machine-id"
 # Do not generate SSH host keys: sshd creates them on first boot.
 rm -f "${ROOTFS_DIR}"/etc/openssh/ssh_host_* 2>/dev/null || true
 
-if [[ ! -e "${ROOTFS_DIR}/sbin/init" ]]; then
-    ln -sf "${SYSTEMD_BIN#/usr}" "${ROOTFS_DIR}/sbin/init"
-fi
-
-chroot "${ROOTFS_DIR}" /usr/bin/systemctl enable "${SERVICES[@]}"
+# PID 1 is deliberately not installed here: the package stratum only provides
+# userspace. AltOS Core chooses init and renders /sbin/init and service
+# directories from the plan (`altval -apply-init -root ...`).
 
 # ============================================================
 # 9. Checks
@@ -273,19 +270,21 @@ rpm --root "${ROOTFS_DIR}" -qa \
     --qf '%{NAME} %{EPOCH}:%{VERSION}-%{RELEASE} %{ARCH}\n' \
     | sort > "${MANIFEST_PATH}"
 
-cat > "${DESC_PATH}" <<EOF
 {
-  "name": "${STRATUM_NAME}",
-  "distro": "ALT ${BRANCH%%/*}",
-  "arch": "${ARCH}",
-  "libc": "glibc",
-  "init": "systemd",
-  "manager": "apt-rpm",
-  "repository": "${REPO_BASE} ${BRANCH}/${ARCH} classic",
-  "packages": ${PKG_COUNT},
-  "built": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-}
-EOF
+    echo "{"
+    echo "  \"name\": \"${STRATUM_NAME}\","
+    echo "  \"distro\": \"ALT ${BRANCH%%/*}\","
+    echo "  \"arch\": \"${ARCH}\","
+    echo "  \"libc\": \"glibc\","
+    if [[ -n "${INIT}" ]]; then
+        echo "  \"init\": \"${INIT}\","
+    fi
+    echo "  \"manager\": \"apt-rpm\","
+    echo "  \"repository\": \"${REPO_BASE} ${BRANCH}/${ARCH} classic\","
+    echo "  \"packages\": ${PKG_COUNT},"
+    echo "  \"built\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\""
+    echo "}"
+} > "${DESC_PATH}"
 
 # ============================================================
 # 11. Archive

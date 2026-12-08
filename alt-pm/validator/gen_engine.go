@@ -26,6 +26,7 @@ type SpecSymlink struct {
 type InitSpec struct {
 	Pid1Type   string
 	Pid1Bin    string
+	Pid1Link   string // необязательная ссылка PID 1 (например /sbin/init)
 	ServiceDir string
 	ActiveDir  string
 	LogDir     string
@@ -55,6 +56,8 @@ func ParseInitSpec(specIR []IREntry, pid1Override Pid1Spec) (*InitSpec, error) {
 			spec.Pid1Type, _ = e.Value.(string)
 		case "pid1.bin":
 			spec.Pid1Bin, _ = e.Value.(string)
+		case "pid1.link":
+			spec.Pid1Link, _ = e.Value.(string)
 		case "flags.service_dir":
 			if v, ok := e.Value.(string); ok && v != "" {
 				spec.ServiceDir = v
@@ -116,10 +119,72 @@ func ParseInitSpec(specIR []IREntry, pid1Override Pid1Spec) (*InitSpec, error) {
 	if pid1Override.ActiveDir != "" {
 		spec.ActiveDir = pid1Override.ActiveDir
 	}
+
+	// Тип PID 1 выбирает план, а не генератор: спецификация может его
+	// повторить, но не подменить. Пустой тип берём из плана.
+	if pid1Override.Type != "" {
+		if spec.Pid1Type == "" {
+			spec.Pid1Type = pid1Override.Type
+		} else if spec.Pid1Type != pid1Override.Type {
+			return nil, fmt.Errorf("в спецификации PID 1 указан %q, а план требует %q", spec.Pid1Type, pid1Override.Type)
+		}
+	}
 	if spec.Pid1Bin == "" {
 		return nil, fmt.Errorf("в спецификации PID 1 не задан pid1.bin")
 	}
+	if !filepath.IsAbs(spec.Pid1Bin) {
+		return nil, fmt.Errorf("pid1.bin должен быть абсолютным путём: %q", spec.Pid1Bin)
+	}
+	if spec.Pid1Link != "" && !filepath.IsAbs(spec.Pid1Link) {
+		return nil, fmt.Errorf("pid1.link должен быть абсолютным путём: %q", spec.Pid1Link)
+	}
 	return spec, nil
+}
+
+// RenderPid1 описывает необязательную точку входа PID 1 (например
+// /sbin/init -> /lib/systemd/systemd). Если pid1.link в спецификации нет,
+// страта не получает /sbin/init: его выбирает Core, а не пакетный бэкенд.
+func RenderPid1(spec *InitSpec) ([]GeneratedArtifact, error) {
+	if spec.Pid1Link == "" {
+		return nil, nil
+	}
+	if !filepath.IsAbs(spec.Pid1Link) || !filepath.IsAbs(spec.Pid1Bin) {
+		return nil, fmt.Errorf("pid1.link и pid1.bin должны быть абсолютными путями")
+	}
+	return []GeneratedArtifact{{
+		Kind:   "symlink",
+		Path:   spec.Pid1Link,
+		Target: spec.Pid1Bin,
+	}}, nil
+}
+
+// ApplyInit — точка входа AltOS Core: читает спецификацию PID 1 из
+// генератора плана, рендерит сервисы и точку входа и пишет их в root.
+// Пакеты и init не связаны: root может быть собран любым пакетным бэкендом.
+func ApplyInit(root string, plan *BuildPlan) error {
+	if root == "" {
+		return fmt.Errorf("apply-init требует staging root")
+	}
+	if plan.Pid1.Generator == "" {
+		return fmt.Errorf("план не задаёт генератор PID 1")
+	}
+	ir, err := EvaluateModules(plan.Pid1.Generator, StandardLib())
+	if err != nil {
+		return err
+	}
+	spec, err := ParseInitSpec(ir, plan.Pid1)
+	if err != nil {
+		return err
+	}
+	arts, err := RenderServices(spec, plan.Services)
+	if err != nil {
+		return err
+	}
+	pid1, err := RenderPid1(spec)
+	if err != nil {
+		return err
+	}
+	return ApplyArtifacts(root, append(arts, pid1...))
 }
 
 // RenderServices генерирует список файлов и симлинков для всех сервисов из BuildPlan.
@@ -175,6 +240,8 @@ func RenderServices(spec *InitSpec, services []ServiceIR) ([]GeneratedArtifact, 
 }
 
 // ApplyArtifacts записывает сгенерированные файлы и симлинки в целевой корень (например, / или staging-дир).
+// Абсолютные цели симлинков НЕ префиксуются rootDir: ссылка должна работать
+// после переноса rootfs на место, а не указывать внутрь staging-каталога.
 func ApplyArtifacts(rootDir string, artifacts []GeneratedArtifact) error {
 	for _, a := range artifacts {
 		dst := filepath.Join(rootDir, strings.TrimPrefix(a.Path, "/"))
@@ -193,12 +260,10 @@ func ApplyArtifacts(rootDir string, artifacts []GeneratedArtifact) error {
 			if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 				return err
 			}
-			_ = os.Remove(dst)
-			target := a.Target
-			if rootDir != "" && rootDir != "/" {
-				target = filepath.Join(rootDir, strings.TrimPrefix(a.Target, "/"))
+			if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
+				return err
 			}
-			if err := os.Symlink(target, dst); err != nil {
+			if err := os.Symlink(a.Target, dst); err != nil {
 				return err
 			}
 		}

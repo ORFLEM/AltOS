@@ -122,14 +122,14 @@ exec svlogd -tt {{.LogDir}}/{{.Name}}
 		t.Fatalf("ожидался 'sv once .' для restart=no, получено:\n%s", string(oneshotRun))
 	}
 
-	// Проверяем симлинк активации
+	// Проверяем симлинк активации: цель остаётся абсолютной, без staging-префикса
 	linkPath := filepath.Join(tmpRoot, "run/altos/service/sshd")
 	linkTarget, err := os.Readlink(linkPath)
 	if err != nil {
 		t.Fatalf("ожидался симлинк %s: %v", linkPath, err)
 	}
-	if !strings.HasSuffix(linkTarget, "/etc/sv/sshd") {
-		t.Fatalf("неожиданная цель симлинка: %q", linkTarget)
+	if linkTarget != "/etc/sv/sshd" {
+		t.Fatalf("цель симлинка должна быть абсолютной, получено %q", linkTarget)
 	}
 }
 
@@ -270,5 +270,78 @@ func TestRenderSystemdGeneratorFile(t *testing.T) {
 	}
 	if !strings.HasSuffix(links["sshd.service"], "/etc/systemd/system/sshd.service") {
 		t.Fatalf("неверная цель wants-симлинка: %q", links["sshd.service"])
+	}
+}
+
+func TestApplyArtifactsKeepsAbsoluteSymlinkTargets(t *testing.T) {
+	root := t.TempDir()
+	arts := []GeneratedArtifact{
+		{Kind: "symlink", Path: "/sbin/init", Target: "/sbin/runit"},
+	}
+	if err := ApplyArtifacts(root, arts); err != nil {
+		t.Fatalf("ApplyArtifacts: %v", err)
+	}
+	target, err := os.Readlink(filepath.Join(root, "sbin/init"))
+	if err != nil || target != "/sbin/runit" {
+		t.Fatalf("абсолютная цель симлинка должна остаться абсолютной: %q, %v", target, err)
+	}
+}
+
+func TestRenderPid1OptionalLink(t *testing.T) {
+	arts, err := RenderPid1(&InitSpec{Pid1Type: "runit", Pid1Bin: "/sbin/runit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(arts) != 0 {
+		t.Fatalf("без pid1.link точка входа не создаётся: %#v", arts)
+	}
+
+	arts, err = RenderPid1(&InitSpec{Pid1Type: "runit", Pid1Bin: "/sbin/runit", Pid1Link: "/sbin/init"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(arts) != 1 || arts[0].Kind != "symlink" || arts[0].Path != "/sbin/init" || arts[0].Target != "/sbin/runit" {
+		t.Fatalf("неверная точка входа PID 1: %#v", arts)
+	}
+}
+
+func TestParseInitSpecRejectsTypeMismatch(t *testing.T) {
+	ir := mustIR(t, `{
+		pid1.type = runit;
+		pid1.bin = /sbin/runit;
+	}`)
+	if _, err := ParseInitSpec(ir, Pid1Spec{Type: "systemd"}); err == nil {
+		t.Fatal("спецификация не должна подменять тип PID 1 из плана")
+	}
+}
+
+func TestApplyInitFromPlan(t *testing.T) {
+	gen, err := filepath.Abs("../example-etc/runit.gen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	plan := &BuildPlan{
+		Pid1: Pid1Spec{Type: "runit", Generator: gen},
+		Services: []ServiceIR{
+			{Name: "sshd", Exec: "/usr/bin/sshd -D", Restart: "always", Log: true},
+		},
+	}
+	if err := ApplyInit(root, plan); err != nil {
+		t.Fatalf("ApplyInit: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "etc/sv/sshd/run")); err != nil {
+		t.Fatalf("не создан run-скрипт сервиса: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "etc/sv/sshd/log/run")); err != nil {
+		t.Fatalf("не создан log/run для сервиса с логом: %v", err)
+	}
+	target, err := os.Readlink(filepath.Join(root, "etc/runit/runsvdir/default/sshd"))
+	if err != nil || target != "/etc/sv/sshd" {
+		t.Fatalf("неверная активация сервиса: %q, %v", target, err)
+	}
+	target, err = os.Readlink(filepath.Join(root, "sbin/init"))
+	if err != nil || target != "/sbin/runit" {
+		t.Fatalf("неверная точка входа PID 1: %q, %v", target, err)
 	}
 }

@@ -1076,6 +1076,7 @@ func main() {
 	jsonDir := flag.String("json", "", "папка: записать AST каждого валидного файла в <имя>.json")
 	eval := flag.Bool("eval", false, "evaluate module graph")
 	plan := flag.Bool("plan", false, "evaluate and resolve build plan")
+	applyInit := flag.Bool("apply-init", false, "render PID 1 services from the plan's generator into -root")
 	backend := flag.String("backend-request", "", "emit backend request for manager")
 	operation := flag.String("operation", "", "backend operation: install (default), inspect, sync")
 	finalize := flag.Bool("finalize", false, "include manifest, archive and publish phase")
@@ -1092,10 +1093,20 @@ func main() {
 		fmt.Fprintln(os.Stderr, "использование: altval [-quiet] [-ast] [-no-imports] [-json папка] файл.alt …")
 		os.Exit(2)
 	}
-	if *eval || *plan || *backend != "" {
+	if *eval || *plan || *backend != "" || *applyInit {
 		if len(files) != 1 {
 			fmt.Fprintln(os.Stderr, "one entrypoint required")
 			os.Exit(2)
+		}
+		if *applyInit {
+			if *backend != "" {
+				fmt.Fprintln(os.Stderr, "apply-init cannot be combined with backend-request")
+				os.Exit(2)
+			}
+			if *root == "" {
+				fmt.Fprintln(os.Stderr, "apply-init requires -root")
+				os.Exit(2)
+			}
 		}
 		ir, e := EvaluateModules(files[0], StandardLib())
 		if e != nil {
@@ -1103,13 +1114,24 @@ func main() {
 			os.Exit(1)
 		}
 		var result any = ir
-		if *plan || *backend != "" {
+		if *plan || *backend != "" || *applyInit {
 			p, errs := ResolveUnified(ir)
 			if len(errs) > 0 {
 				fmt.Fprintln(os.Stderr, errs)
 				os.Exit(1)
 			}
 			result = p
+			if *applyInit {
+				if e := ApplyInit(*root, p); e != nil {
+					fmt.Fprintln(os.Stderr, e)
+					os.Exit(1)
+				}
+				result = map[string]any{
+					"root":     *root,
+					"init":     p.Pid1.Type,
+					"services": len(p.Services),
+				}
+			}
 			if *backend != "" {
 				var r BackendRequest
 				var err error

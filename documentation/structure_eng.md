@@ -47,8 +47,15 @@ The base layer handles boot, kernel, initramfs and integration. Replaceable kern
 .alt → Module Engine → IR → Resolve / BuildPlan
      → Backend Request (JSON, unprivileged)
      → Privileged Executor (root, policy.json)
-     → Staging Manager → XBPS adapter → rootfs
+     → Staging Manager → backend (XBPS / APT-RPM) → rootfs
+     → Core: configure + PID 1 and services from *.gen (altval -apply-init)
 ```
+
+The package backend installs userspace and does not select PID 1. Core applies
+rootfs configuration (hostname, locale, time, `machine-id`, SSH keys) in the
+executor, and a separate `altval -apply-init` command renders init and services
+from `boot.pid1.generator`. One package rootfs can therefore be paired with
+different inits without changing the package base.
 
 ### AltLang / altval
 
@@ -66,7 +73,7 @@ This is not a security sandbox or audited security boundary. Trusted package scr
 
 ## -- Stratum structure --:
 
-A stratum contains rootfs, userspace, libraries, package database, ABI and package acquisition rules. Implemented integrations: Void x86_64/glibc with XBPS and runit, and ALT p11 x86_64/glibc with APT-RPM and systemd. Other RPM/APT backends (including dnf5/libsolv) and Flatpak remain development directions. Do not mix incompatible channels or ABIs.
+A stratum contains rootfs, userspace, libraries, package database, ABI and package acquisition rules. Implemented integrations: Void x86_64/glibc with XBPS and runit, and ALT p11 x86_64/glibc with APT-RPM. The ALT stratum does not impose PID 1: its userspace is built without the `systemd` main package, and init plus services are selected by the plan and rendered by Core (`altval -apply-init`). Other RPM/APT backends (including dnf5/libsolv) and Flatpak remain development directions. Do not mix incompatible channels or ABIs.
 
 Actual `alt-pm/example-etc/stratas.alt`:
 
@@ -77,9 +84,9 @@ Actual `alt-pm/example-etc/stratas.alt`:
 }
 ```
 
-The manager mapping selects the stratum; x86_64 is declared in target. This does not establish support for multiple instances of one manager. Intended lifecycle: declaration → plan → backend request → staging → verification → publication → generation integration. Publication and activation are not implemented.
+The manager mapping selects the stratum; x86_64 is declared in target. This does not establish support for multiple instances of one manager. Intended lifecycle: declaration → plan → backend request → staging → verification → publication → generation integration. PID 1 is selected by the plan independently of packages and rendered by Core (`altval -apply-init`) over the finished rootfs. Publication and activation are not implemented.
 
-ALT research (dark-siders): bootstrap, p11/Sisyphus selection, keys and mirrors, RPM database, dependency resolver, scriptlets, ownership, capabilities, symlinks, initramfs and integrity verification. First target is a verified separate rootfs, not cross-stratum integration. This is a research checklist, not a final API.
+ALT (dark-siders): the x86_64 bootstrap research is done. The p11 channel was chosen; trusted keys and mirrors, the RPM database, APT-RPM, scriptlets, ownership, capabilities, symlinks and integrity checks were verified. The first result is a verified separate rootfs; cross-stratum integration remains separate work. PID 1 is not part of the package stratum: the plan selects it and Core renders `*.gen`. dnf5/libsolv were not verified for p11, and unverified inits are not claimed as supported. Do not mix channels or ABIs without verification.
 
 ## -- Data formats --:
 
@@ -98,7 +105,7 @@ The intended active generation is projected into FHS through links and/or mounts
 
 ## -- Detailed development roadmap --:
 
-A: parser/IR prototype; B: Module Engine/eval/plan working with incomplete typing and semantics; C1: Void bootstrap/packaging and integrity checked, script automated; C2: real XBPS install verified; C3: staging verified on NixOS and Void.
+A: parser/IR prototype; B: Module Engine/eval/plan working with incomplete typing and semantics; C1: Void bootstrap/packaging and integrity checked, script automated; C2: real XBPS install verified; C2b: real APT-RPM install in a VM verified (686 packages with the earlier `systemd` seed; the init-neutral seed is covered by unit and mock tests); C3: staging verified on NixOS and Void.
 
 - F0.1–F0.3: functionally verified; independent key provenance and security review remain open.
 - F0.4: prepared/running/failed/complete states, interrupted build detection, clean-root retry with retained cache, sync and package database verification, readiness manifest. Never publish partial builds.

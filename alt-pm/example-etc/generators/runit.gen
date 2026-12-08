@@ -1,89 +1,42 @@
 # /etc/altos/generators/runit.gen
-# Генератор сервисов из промежуточного представления (Service IR) в структуру runit
+# Генератор сервисов из промежуточного представления (Service IR) в runit.
+# Формат — плоская спецификация PID 1, которую читает gen_engine.go.
+# Тип PID 1 выбирает план (boot.pid1.type); здесь он только повторяется.
+# pid1.link необязателен: без него страта не навязывает /sbin/init.
 
-{ services, pid1Config, lib }:
-
-let
-  serviceDir = pid1Config.serviceDir or "/etc/sv";
-  activeDir  = pid1Config.activeDir  or "/run/altos/service";
-
-  # Нормализация встроенных и кастомных сервисов в единый Service IR
-  normalizedServices =
-    let
-      builtinList =
-        lib.optional (services.sshd.enable or false) {
-          name = "sshd";
-          exec = "/usr/bin/sshd -D -p ${toString (services.sshd.port or 22)}";
-          env = {};
-          after = [ "network" ];
-          restart = "always";
-          log = true;
-        };
-
-      customList =
-        lib.mapAttrsToList (name: cfg: {
-          inherit name;
-          exec =
-            if cfg ? script then
-              "/bin/sh ${lib.escapeShellArg (toString cfg.script)}"
-            else
-              cfg.exec;
-          env = cfg.env or {};
-          after = cfg.after or [];
-          restart = cfg.restart or "always";
-          log = cfg.log or true;
-        }) (lib.filterAttrs (_: c: c.enable or false) (services.custom or {}));
-    in
-      builtinList ++ customList;
-
-  # Сборка исполняемого файла ./run для сервиса
-  mkRunScript = svc:
-    let
-      envLines = lib.mapAttrsToList (k: v: "export ${k}=${lib.escapeShellArg (toString v)}") svc.env;
-      depLines = map (dep: "sv check ${lib.escapeShellArg dep} >/dev/null || exit 1") svc.after;
-      onceGuard = lib.optionalString (svc.restart == "no") "sv once .
-";
-    in ''
-      #!/bin/sh
-      exec 2>&1
-      ${lib.concatStringsSep "
-" envLines}
-      ${lib.concatStringsSep "
-" depLines}
-      ${onceGuard}exec ${svc.exec}
-    '';
-
-  # Сборка ./log/run для логирования через svlogd
-  mkLogRunScript = svc: ''
-    #!/bin/sh
-    mkdir -p /var/log/runit/${svc.name}
-    exec chpst -u _logd svlogd -tt /var/log/runit/${svc.name}
-  '';
-
-  # Генерация файлов и симлинков активации для каждого сервиса
-  mkServiceFiles = svc:
-    let
-      basePath = "${serviceDir}/${svc.name}";
-    in
-      [
-        {
-          path = "${basePath}/run";
-          mode = "0755";
-          content = mkRunScript svc;
-        }
-        {
-          path = "${activeDir}/${svc.name}";
-          symlinkTo = basePath;
-        }
-      ]
-      ++ lib.optional svc.log {
-        path = "${basePath}/log/run";
-        mode = "0755";
-        content = mkLogRunScript svc;
-      };
-
-in
 {
-  pid1Exec = "/sbin/runit";
-  files = lib.concatMap mkServiceFiles normalizedServices;
+ pid1.type = runit;
+ pid1.bin = /sbin/runit;
+ pid1.link = /sbin/init;
+ flags.service_dir = /etc/sv;
+ flags.active_dir = /etc/runit/runsvdir/default;
+ flags.log_dir = /var/log/runit;
+
+ service_layout.files = [
+  {
+   rel_path = "run";
+   mode = "0755";
+   template = '''#!/bin/sh
+exec 2>&1
+{{.EnvExports}}{{.AfterChecks}}{{.OnceGuard}}exec {{.Exec}}
+''';
+  },
+  {
+   rel_path = "log/run";
+   mode = "0755";
+   when = "has_log";
+   template = '''#!/bin/sh
+mkdir -p {{.LogDir}}/{{.Name}}
+exec chpst -u _logd svlogd -tt {{.LogDir}}/{{.Name}}
+''';
+  }
+ ];
+
+ service_layout.symlinks = [
+  {
+   from = "{{.ServiceDir}}/{{.Name}}";
+   to = "{{.ActiveDir}}/{{.Name}}";
+   when = "enabled";
+  }
+ ];
 }

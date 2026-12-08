@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 )
@@ -25,17 +26,20 @@ type Finalize struct {
 	Publish string `json:"publish"`
 }
 type Request struct {
-	Protocol   string     `json:"protocol"`
-	Operation  string     `json:"operation"`
-	Root       string     `json:"root"`
-	Cache      string     `json:"cache"`
-	Tools      string     `json:"tools"`
-	Arch       string     `json:"arch"`
-	Repository string     `json:"repository"`
-	Packages   []string   `json:"packages"`
-	Configure  *Configure `json:"configure,omitempty"`
-	Finalize   *Finalize  `json:"finalize,omitempty"`
-	Stratum    string     `json:"stratum,omitempty"`
+	Protocol   string   `json:"protocol"`
+	Operation  string   `json:"operation"`
+	Root       string   `json:"root"`
+	Cache      string   `json:"cache"`
+	Tools      string   `json:"tools"`
+	Arch       string   `json:"arch"`
+	Repository string   `json:"repository"`
+	Packages   []string `json:"packages"`
+	// Init is metadata selected by the plan: the executor passes it to the
+	// backend, which only records it in the stratum description.
+	Init      string     `json:"init,omitempty"`
+	Configure *Configure `json:"configure,omitempty"`
+	Finalize  *Finalize  `json:"finalize,omitempty"`
+	Stratum   string     `json:"stratum,omitempty"`
 }
 type Policy struct {
 	Request Request `json:"request"`
@@ -131,9 +135,73 @@ func sameFinalize(x, y *Finalize) bool {
 	}
 	return x.Output == y.Output && x.Publish == y.Publish
 }
+
+var (
+	hostnamePattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+	localePattern   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_@.-]*\.UTF-8$`)
+	timezonePattern = regexp.MustCompile(`^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$`)
+)
+
+// configureRoot applies rootfs settings that cannot be expressed as packages.
+// This is Core work: the package backend must not write hostname, locale,
+// machine-id or init metadata, so userspace and PID 1 stay independent.
+func configureRoot(root string, c *Configure) error {
+	if c == nil {
+		return nil
+	}
+	if !hostnamePattern.MatchString(c.Hostname) {
+		return fmt.Errorf("invalid hostname %q", c.Hostname)
+	}
+	if !localePattern.MatchString(c.Locale) {
+		return fmt.Errorf("invalid locale %q", c.Locale)
+	}
+	if !timezonePattern.MatchString(c.Timezone) || strings.Contains(c.Timezone, "..") {
+		return fmt.Errorf("invalid timezone %q", c.Timezone)
+	}
+	tz := filepath.Join(root, "usr/share/zoneinfo", c.Timezone)
+	if st, e := os.Stat(tz); e != nil || st.IsDir() {
+		return fmt.Errorf("timezone %q is not installed in the root", c.Timezone)
+	}
+	etc := filepath.Join(root, "etc")
+	if e := os.MkdirAll(etc, 0755); e != nil {
+		return e
+	}
+	if e := os.WriteFile(filepath.Join(etc, "hostname"), []byte(c.Hostname+"\n"), 0644); e != nil {
+		return e
+	}
+	if e := os.WriteFile(filepath.Join(etc, "locale.conf"), []byte("LANG="+c.Locale+"\n"), 0644); e != nil {
+		return e
+	}
+	localtime := filepath.Join(etc, "localtime")
+	if e := os.Remove(localtime); e != nil && !os.IsNotExist(e) {
+		return e
+	}
+	if e := os.Symlink("/usr/share/zoneinfo/"+c.Timezone, localtime); e != nil {
+		return e
+	}
+	// An empty machine-id makes every clone generate its own on first boot.
+	if e := os.WriteFile(filepath.Join(etc, "machine-id"), nil, 0644); e != nil {
+		return e
+	}
+	if e := os.Remove(filepath.Join(root, "var/lib/dbus/machine-id")); e != nil && !os.IsNotExist(e) {
+		return e
+	}
+	// sshd generates host keys on first boot; shipping them would clone secrets.
+	keys, e := filepath.Glob(filepath.Join(etc, "openssh/ssh_host_*"))
+	if e != nil {
+		return e
+	}
+	for _, k := range keys {
+		if e := os.Remove(k); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
 func validate(r Request, p Policy) error {
 	a := p.Request
-	if (r.Operation != "install" && r.Operation != "finalize" && r.Operation != "inspect" && r.Operation != "sync") || (r.Operation == "finalize" && r.Finalize == nil) || r.Protocol != "1" || a.Protocol != r.Protocol || a.Operation != r.Operation || r.Root != a.Root || r.Cache != a.Cache || r.Tools != a.Tools || r.Arch != a.Arch || r.Repository != a.Repository || r.Stratum != a.Stratum || !sameConfigure(r.Configure, a.Configure) || !sameFinalize(r.Finalize, a.Finalize) {
+	if (r.Operation != "install" && r.Operation != "finalize" && r.Operation != "inspect" && r.Operation != "sync") || (r.Operation == "finalize" && r.Finalize == nil) || r.Protocol != "1" || a.Protocol != r.Protocol || a.Operation != r.Operation || r.Root != a.Root || r.Cache != a.Cache || r.Tools != a.Tools || r.Arch != a.Arch || r.Repository != a.Repository || r.Stratum != a.Stratum || r.Init != a.Init || !sameConfigure(r.Configure, a.Configure) || !sameFinalize(r.Finalize, a.Finalize) {
 		return fmt.Errorf("request outside administrator policy")
 	}
 	if r.Operation == "inspect" || r.Operation == "sync" {
@@ -208,7 +276,10 @@ func run() error {
 		}
 	}
 	// The runner independently validates the root tree and mount targets.
-	data, e := json.Marshal(r)
+	// Configure belongs to Core, so the package backend never receives it.
+	backendRequest := r
+	backendRequest.Configure = nil
+	data, e := json.Marshal(backendRequest)
 	if e != nil {
 		return e
 	}
@@ -240,6 +311,13 @@ func run() error {
 	}
 	if resp.Protocol != "1" || !resp.OK {
 		return fmt.Errorf("backend failed: %s", strings.TrimSpace(resp.Error))
+	}
+	// Rootfs configuration runs only after a successful install transaction
+	// and only as Core work.
+	if r.Operation == "install" {
+		if e = configureRoot(r.Root, r.Configure); e != nil {
+			return e
+		}
 	}
 	_, e = os.Stdout.Write(out)
 	return e

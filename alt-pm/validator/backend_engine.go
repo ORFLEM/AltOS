@@ -17,6 +17,10 @@ type BackendSpec struct {
 	Operations                          map[string]bool
 	StagingRunner                       string
 }
+
+// BackendConfigure is rootfs configuration selected by the plan. It is Core
+// work: the request carries it to the executor, which applies it and never
+// forwards it to the package backend.
 type BackendConfigure struct {
 	Hostname string `json:"hostname"`
 	Locale   string `json:"locale"`
@@ -27,17 +31,20 @@ type BackendFinalize struct {
 	Publish string `json:"publish"`
 }
 type BackendRequest struct {
-	Protocol   string            `json:"protocol"`
-	Operation  string            `json:"operation"`
-	Root       string            `json:"root"`
-	Cache      string            `json:"cache"`
-	Tools      string            `json:"tools"`
-	Arch       string            `json:"arch"`
-	Repository string            `json:"repository"`
-	Packages   []string          `json:"packages"`
-	Configure  *BackendConfigure `json:"configure,omitempty"`
-	Finalize   *BackendFinalize  `json:"finalize,omitempty"`
-	Stratum    string            `json:"stratum,omitempty"`
+	Protocol   string   `json:"protocol"`
+	Operation  string   `json:"operation"`
+	Root       string   `json:"root"`
+	Cache      string   `json:"cache"`
+	Tools      string   `json:"tools"`
+	Arch       string   `json:"arch"`
+	Repository string   `json:"repository"`
+	Packages   []string `json:"packages"`
+	// Init is Core metadata for the stratum description. The package backend
+	// must not treat it as an instruction to install or configure a PID 1.
+	Init      string            `json:"init,omitempty"`
+	Configure *BackendConfigure `json:"configure,omitempty"`
+	Finalize  *BackendFinalize  `json:"finalize,omitempty"`
+	Stratum   string            `json:"stratum,omitempty"`
 }
 type BackendResponse struct {
 	Protocol string `json:"protocol"`
@@ -117,6 +124,9 @@ func (b BackendSpec) Run(ctx context.Context, r BackendRequest) (BackendResponse
 		return out, e
 	}
 	cmd := exec.CommandContext(ctx, b.Executable)
+	// Configure is Core work and must never reach the package backend, even in
+	// unprivileged mock mode where the backend is invoked directly.
+	r.Configure = nil
 	if b.StagingRunner != "" && r.Operation != "finalize" {
 		runner, err := filepath.Abs(b.StagingRunner)
 		if err != nil {
@@ -235,6 +245,7 @@ func backendRequestFromPlan(plan *BuildPlan, manager, root, cache, tools, arch, 
 		Arch:       arch,
 		Repository: repo,
 		Packages:   append([]string(nil), plan.PackagesByMgr[manager]...),
+		Init:       plan.Pid1.Type,
 		Configure: &BackendConfigure{
 			Hostname: plan.Hostname,
 			Locale:   plan.Locale,

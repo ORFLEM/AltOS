@@ -22,17 +22,19 @@ import (
 )
 
 type Request struct {
-	Protocol   string     `json:"protocol"`
-	Operation  string     `json:"operation"`
-	Root       string     `json:"root"`
-	Cache      string     `json:"cache"`
-	Tools      string     `json:"tools"`
-	Arch       string     `json:"arch"`
-	Repository string     `json:"repository"`
-	Packages   []string   `json:"packages"`
-	Configure  *Configure `json:"configure,omitempty"`
-	Finalize   *Finalize  `json:"finalize,omitempty"`
-	Stratum    string     `json:"stratum,omitempty"`
+	Protocol   string   `json:"protocol"`
+	Operation  string   `json:"operation"`
+	Root       string   `json:"root"`
+	Cache      string   `json:"cache"`
+	Tools      string   `json:"tools"`
+	Arch       string   `json:"arch"`
+	Repository string   `json:"repository"`
+	Packages   []string `json:"packages"`
+	// Init is Core metadata: the PID 1 type selected by the plan. The adapter
+	// only records it in the stratum description and never acts on it.
+	Init     string    `json:"init,omitempty"`
+	Finalize *Finalize `json:"finalize,omitempty"`
+	Stratum  string    `json:"stratum,omitempty"`
 }
 
 // Finalize carries the paths for the packaging operation. It is required for
@@ -42,13 +44,6 @@ type Finalize struct {
 	Publish string `json:"publish"`
 }
 
-// Configure carries the rootfs settings that cannot be expressed as packages.
-// It is applied once, after the install transaction, and is idempotent.
-type Configure struct {
-	Hostname string `json:"hostname"`
-	Locale   string `json:"locale"`
-	Timezone string `json:"timezone"`
-}
 type Response struct {
 	Protocol string `json:"protocol"`
 	OK       bool   `json:"ok"`
@@ -109,30 +104,14 @@ func validateRepository(repo string) (string, error) {
 	return "", fmt.Errorf("unsupported repository scheme %q", u.Scheme)
 }
 
-var (
-	hostnamePattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
-	localePattern   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_@.-]*\.UTF-8$`)
-	timezonePattern = regexp.MustCompile(`^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$`)
-)
-
-// Configure is a projection of the build plan: the adapter validates and
-// applies it. Empty fields are rejected instead of silently defaulting.
-func validateConfigure(r Request) error {
-	c := r.Configure
-	if c == nil {
+// Init is a stratum description field, not an instruction: it must look like
+// an init name and is otherwise opaque to the package backend.
+func validateInit(r Request) error {
+	if r.Init == "" {
 		return nil
 	}
-	if r.Operation != "install" && r.Operation != "finalize" {
-		return fmt.Errorf("configure requires install or finalize")
-	}
-	if !hostnamePattern.MatchString(c.Hostname) {
-		return fmt.Errorf("invalid hostname %q", c.Hostname)
-	}
-	if !localePattern.MatchString(c.Locale) {
-		return fmt.Errorf("invalid locale %q", c.Locale)
-	}
-	if !timezonePattern.MatchString(c.Timezone) || strings.Contains(c.Timezone, "..") {
-		return fmt.Errorf("invalid timezone %q", c.Timezone)
+	if !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9+_.-]*$`).MatchString(r.Init) {
+		return fmt.Errorf("invalid init %q", r.Init)
 	}
 	return nil
 }
@@ -159,28 +138,6 @@ func validateFinalize(r Request) error {
 		}
 	}
 	return nil
-}
-
-// Services are derived from the requested packages, so the plan does not need
-// ALT-specific unit names. Unit existence is checked after the transaction.
-func serviceUnits(packages []string) []string {
-	var units []string
-	seen := map[string]bool{}
-	add := func(u string) {
-		if !seen[u] {
-			seen[u] = true
-			units = append(units, u)
-		}
-	}
-	for _, p := range packages {
-		switch p {
-		case "openssh-server":
-			add("sshd.service")
-		case "NetworkManager":
-			add("NetworkManager.service")
-		}
-	}
-	return units
 }
 
 // The trust bundle is provisioned by the operator from independently verified
@@ -473,96 +430,10 @@ func install(r Request, conf string) error {
 	return nil
 }
 
-// reconfigure turns a just-installed rootfs into a bootable stratum. It mirrors
-// the manual steps from the build script and is safe to run twice.
-func reconfigure(r Request) error {
-	c := r.Configure
-	if c == nil {
-		return nil
-	}
-	root := r.Root
-	tz := filepath.Join(root, "usr/share/zoneinfo", c.Timezone)
-	if st, err := os.Stat(tz); err != nil || st.IsDir() {
-		return fmt.Errorf("timezone %q is not installed in the root", c.Timezone)
-	}
-	etc := filepath.Join(root, "etc")
-	if err := os.MkdirAll(etc, 0755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(etc, "hostname"), []byte(c.Hostname+"\n"), 0644); err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(etc, "locale.conf"), []byte("LANG="+c.Locale+"\n"), 0644); err != nil {
-		return err
-	}
-	localtime := filepath.Join(etc, "localtime")
-	if err := os.Remove(localtime); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	if err := os.Symlink("/usr/share/zoneinfo/"+c.Timezone, localtime); err != nil {
-		return err
-	}
-	// An empty machine-id makes every clone generate its own on first boot.
-	if err := os.WriteFile(filepath.Join(etc, "machine-id"), nil, 0644); err != nil {
-		return err
-	}
-	if err := os.Remove(filepath.Join(root, "var/lib/dbus/machine-id")); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	// sshd generates host keys on first boot; shipping them would clone secrets.
-	keys, err := filepath.Glob(filepath.Join(etc, "openssh/ssh_host_*"))
-	if err != nil {
-		return err
-	}
-	for _, k := range keys {
-		if err := os.Remove(k); err != nil {
-			return err
-		}
-	}
-	if err := os.MkdirAll(filepath.Join(root, "sbin"), 0755); err != nil {
-		return err
-	}
-	init := filepath.Join(root, "sbin/init")
-	if _, err := os.Lstat(init); os.IsNotExist(err) {
-		if err := os.Symlink("/lib/systemd/systemd", init); err != nil {
-			return err
-		}
-	}
-	units := serviceUnits(r.Packages)
-	if len(units) == 0 {
-		return nil
-	}
-	return enableServices(root, units)
-}
-
-// enableServices uses the host systemctl in offline mode: the target units are
-// read, but nothing from the target is executed. Host and stratum share p11.
-func enableServices(root string, units []string) error {
-	systemctl := filepath.Join(root, "usr/bin/systemctl")
-	if st, err := os.Stat(systemctl); err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0100 == 0 {
-		return fmt.Errorf("systemctl is required to enable services")
-	}
-	for _, u := range units {
-		found := false
-		for _, dir := range []string{"usr/lib/systemd/system", "lib/systemd/system", "etc/systemd/system"} {
-			st, err := os.Stat(filepath.Join(root, dir, u))
-			if err == nil && st.Mode().IsRegular() {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return fmt.Errorf("service unit %s is not installed", u)
-		}
-	}
-	cmd := exec.Command("systemctl", append([]string{"--root=" + root, "enable"}, units...)...)
-	cmd.Stdout = os.Stderr
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("systemctl enable: %w", err)
-	}
-	return nil
-}
+// The rootfs configuration (hostname, locale, timezone, machine-id, SSH host
+// keys) belongs to AltOS Core, not to the package backend. The adapter only
+// installs packages and records metadata, so the same stratum can be paired
+// with any init system chosen by the plan.
 
 // finalize writes the manifest, description, archive, checksum and optionally
 // publishes a complete set to the stratum directory. It is the pipeline
@@ -619,7 +490,7 @@ func finalize(r Request) (string, error) {
 		Distro     string `json:"distro"`
 		Arch       string `json:"arch"`
 		Libc       string `json:"libc"`
-		Init       string `json:"init"`
+		Init       string `json:"init,omitempty"`
 		Manager    string `json:"manager"`
 		Repository string `json:"repository"`
 		Packages   int    `json:"packages"`
@@ -629,7 +500,7 @@ func finalize(r Request) (string, error) {
 		Distro:     altDistro(r.Repository),
 		Arch:       r.Arch,
 		Libc:       "glibc",
-		Init:       "systemd",
+		Init:       r.Init,
 		Manager:    "apt-rpm",
 		Repository: r.Repository,
 		Packages:   len(manifest),
@@ -805,7 +676,7 @@ func run(r Request) (string, error) {
 			return "", err
 		}
 	}
-	if err := validateConfigure(r); err != nil {
+	if err := validateInit(r); err != nil {
 		return "", err
 	}
 	if err := validateFinalize(r); err != nil {
@@ -891,9 +762,6 @@ func run(r Request) (string, error) {
 			return "", fmt.Errorf("basesystem must be requested first")
 		}
 		if err := install(r, conf); err != nil {
-			return "", err
-		}
-		if err := reconfigure(r); err != nil {
 			return "", err
 		}
 		return "", nil

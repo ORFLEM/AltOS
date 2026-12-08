@@ -1,1 +1,42 @@
-{ pid1 { type = runit; bin = '/sbin/runit'; }; flags { service_dir = '/etc/sv'; active_dir = '/etc/runit/runsvdir/default'; log_dir = '/var/log/runit'; }; }
+# /etc/altos/runit.gen
+# Генератор сервисов из промежуточного представления (Service IR) в runit.
+# Формат — плоская спецификация PID 1, которую читает gen_engine.go.
+# Тип PID 1 выбирает план (boot.pid1.type); здесь он только повторяется.
+# pid1.link необязателен: без него страта не навязывает /sbin/init.
+
+{
+ pid1.type = runit;
+ pid1.bin = /sbin/runit;
+ pid1.link = /sbin/init;
+ flags.service_dir = /etc/sv;
+ flags.active_dir = /etc/runit/runsvdir/default;
+ flags.log_dir = /var/log/runit;
+
+ service_layout.files = [
+  {
+   rel_path = "run";
+   mode = "0755";
+   template = '''#!/bin/sh
+exec 2>&1
+{{.EnvExports}}{{.AfterChecks}}{{.OnceGuard}}exec {{.Exec}}
+''';
+  },
+  {
+   rel_path = "log/run";
+   mode = "0755";
+   when = "has_log";
+   template = '''#!/bin/sh
+mkdir -p {{.LogDir}}/{{.Name}}
+exec chpst -u _logd svlogd -tt {{.LogDir}}/{{.Name}}
+''';
+  }
+ ];
+
+ service_layout.symlinks = [
+  {
+   from = "{{.ServiceDir}}/{{.Name}}";
+   to = "{{.ActiveDir}}/{{.Name}}";
+   when = "enabled";
+  }
+ ];
+}
